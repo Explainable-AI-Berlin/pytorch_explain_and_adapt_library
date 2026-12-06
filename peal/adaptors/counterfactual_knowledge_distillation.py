@@ -47,7 +47,12 @@ from pydantic import PositiveInt
 from typing import Union
 
 from peal.architectures.predictors import TorchvisionModel, get_predictor
-from peal.global_utils import load_yaml_config, save_yaml_config, cprint
+from peal.global_utils import (
+    load_yaml_config,
+    save_yaml_config,
+    cprint,
+    group_indices_by_factual,
+)
 from peal.sparse_dictionaries.interfaces import SparseDictionaryConfig
 from peal.sparse_dictionaries.sparse_dictionary_factory import get_sparse_dictionary
 from peal.training.loggers import log_images_to_writer
@@ -863,6 +868,7 @@ class CFKD(Adaptor):
             from torch.utils.tensorboard import SummaryWriter
 
             writer = SummaryWriter(log_dir)
+            self.ensure_group_accuracies()
 
         if not os.path.exists(
             os.path.join(self.base_dir, "0", "validation_tracked_values.npz")
@@ -1574,6 +1580,37 @@ class CFKD(Adaptor):
         )
         return unbiasedness
 
+    def _attempt_layout(self, tracked_values, n_entries, n_attempts):
+        """Map (factual i, attempt c) to a position in the flat tracked lists."""
+        grouping = getattr(self.adaptor_config.explainer, "attempt_grouping", "index")
+        if grouping == "factual":
+            groups = [
+                group
+                for group in group_indices_by_factual(tracked_values["x_list"])
+                if len(group) > 0
+            ]
+
+            def index_of(i, c):
+                return groups[i][c] if c < len(groups[i]) else -1
+
+            return len(groups), index_of
+
+        if grouping != "index":
+            raise ValueError(
+                f"attempt_grouping must be 'index' or 'factual', not {grouping!r}"
+            )
+        num_factuals = n_entries // n_attempts
+        is_sequential = False
+        y_val = tracked_values.get("y_list", None)
+        if y_val is not None and len(y_val) == n_entries:
+            if num_factuals > 1 and y_val[0] == y_val[num_factuals]:
+                is_sequential = True
+
+        def index_of(i, c):
+            return c * num_factuals + i if is_sequential else i * n_attempts + c
+
+        return num_factuals, index_of
+
     def calculate_feedback_stats(self, tracked_values, feedback, finetune_iteration):
         """Explainer metrics from the teacher verdicts of one validation pass.
 
@@ -1618,12 +1655,9 @@ class CFKD(Adaptor):
 
         # Determine layout and select highest-confidence attempt per factual
         if not has_clusters and n_attempts > 1 and len(feedback) % n_attempts == 0:
-            num_factuals = len(feedback) // n_attempts
-            is_sequential = False
-            y_val = tracked_values.get("y_list", None)
-            if y_val is not None and len(y_val) == len(feedback):
-                if num_factuals > 1 and y_val[0] == y_val[num_factuals]:
-                    is_sequential = True
+            num_factuals, index_of = self._attempt_layout(
+                tracked_values, len(feedback), n_attempts
+            )
 
             best_feedback = []
             best_y_list = []
@@ -1634,8 +1668,8 @@ class CFKD(Adaptor):
                 best_conf = -1.0
                 best_idx = -1
                 for c in range(n_attempts):
-                    idx = c * num_factuals + i if is_sequential else i * n_attempts + c
-                    if idx < len(tracked_values["y_target_end_confidence_list"]):
+                    idx = index_of(i, c)
+                    if 0 <= idx < len(tracked_values["y_target_end_confidence_list"]):
                         conf = float(
                             tracked_values["y_target_end_confidence_list"][idx]
                         )
@@ -1810,6 +1844,11 @@ class CFKD(Adaptor):
                         base_dir=iter_dir,
                     )
 
+            attempt_grouping = getattr(
+                self.adaptor_config.explainer, "attempt_grouping", "index"
+            )
+            best_factual = None
+
             if has_clusters and n_attempts > 1:
                 # For each factual, pick the cluster with the highest original confidence
                 best_original_confidence = []
@@ -1877,24 +1916,21 @@ class CFKD(Adaptor):
                     best_distilled_confidence = []
                     best_counterfactual = []
                     best_feedback = []
-                    num_factuals = len(feedback) // n_attempts
-                    is_sequential = False
-                    y_val = tracked_values.get("y_list", None)
-                    if y_val is not None and len(y_val) == len(feedback):
-                        if num_factuals > 1 and y_val[0] == y_val[num_factuals]:
-                            is_sequential = True
+                    num_factuals, index_of = self._attempt_layout(
+                        tracked_values, len(feedback), n_attempts
+                    )
+                    if attempt_grouping == "factual":
+                        best_factual = []
 
                     for i in range(num_factuals):
                         best_conf = -1.0
                         best_idx = -1
                         for c in active_cluster_indices:
-                            idx = (
-                                c * num_factuals + i
-                                if is_sequential
-                                else i * n_attempts + c
-                            )
-                            if idx < len(
-                                tracked_values["y_target_end_confidence_list"]
+                            idx = index_of(i, c)
+                            if (
+                                0
+                                <= idx
+                                < len(tracked_values["y_target_end_confidence_list"])
                             ):
                                 conf = float(
                                     tracked_values["y_target_end_confidence_list"][idx]
@@ -1929,6 +1965,8 @@ class CFKD(Adaptor):
                                 dist_conf = float(probs[y])
                             best_distilled_confidence.append(dist_conf)
                             best_counterfactual.append(x)
+                            if best_factual is not None:
+                                best_factual.append(tracked_values["x_list"][best_idx])
 
                     original_flipped = [c > 0.5 for c in best_original_confidence]
                     distilled_flipped = [c > 0.5 for c in best_distilled_confidence]
@@ -2046,7 +2084,11 @@ class CFKD(Adaptor):
             for i in range(n_factuals):
                 if original_flipped[i] and distilled_flipped[i]:
                     flipped_cfs.append(best_counterfactual[i])
-                    flipped_facs.append(tracked_values["x_list"][i])
+                    flipped_facs.append(
+                        best_factual[i]
+                        if best_factual is not None
+                        else tracked_values["x_list"][i]
+                    )
                     flipped_orig_confs.append(best_original_confidence[i])
                     flipped_dist_confs.append(best_distilled_confidence[i])
 
@@ -3532,18 +3574,25 @@ class CFKD(Adaptor):
                 and not os.path.exists(decision_boundary_path)
                 and self.adaptor_config.tracking_level >= 4
             ):
-                self.joint_validation_dataloader.dataloaders[
-                    0
-                ].dataset.visualize_decision_boundary(
-                    self.student,
-                    self.adaptor_config.training.test_batch_size,
-                    self.device,
-                    decision_boundary_path,
-                    temperature=self.adaptor_config.explainer.temperature,
-                    train_dataloader=self.dataloader_mixer,
-                    val_dataloaders=self.joint_validation_dataloader,
-                    test_dataloader=self.test_dataloader,
-                )
+                try:
+                    self.joint_validation_dataloader.dataloaders[
+                        0
+                    ].dataset.visualize_decision_boundary(
+                        self.student,
+                        self.adaptor_config.training.test_batch_size,
+                        self.device,
+                        decision_boundary_path,
+                        temperature=self.adaptor_config.explainer.temperature,
+                        train_dataloader=self.dataloader_mixer,
+                        val_dataloaders=self.joint_validation_dataloader,
+                        test_dataloader=self.test_dataloader,
+                    )
+                except Exception as e:
+                    cprint(
+                        f"decision boundary plot skipped: {e}",
+                        self.adaptor_config.tracking_level,
+                        1,
+                    )
 
             # These prestats are consumed only by the NEXT loop iteration
             # (retrieve_counterfactual_list(validation_stats=validation_prestats, ...)).
