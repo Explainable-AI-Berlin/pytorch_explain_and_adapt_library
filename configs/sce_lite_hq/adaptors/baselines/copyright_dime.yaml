@@ -1,0 +1,17 @@
+# python run_cfkd.py --config "<PEAL_BASE>/configs/sce_lite_hq/adaptors/baselines/copyright_dime.yaml"
+adaptor_type: CFKD
+category: adaptor
+batch_size: 4
+calculate_group_accuracies: true
+mixing_ratio: 0.3
+tracking_level: 4
+generator: <PEAL_BASE>/configs/sce_lite_hq/generators/ddpm_copyright_t200.yaml
+explainer: <PEAL_BASE>/configs/sce_lite_hq/explainers/dime_copyright.yaml
+training: <PEAL_BASE>/configs/sce_lite_hq/training/copyright_dime_finetuning.yaml
+data: <PEAL_BASE>/configs/sce_lite_hq/data/copyright_baselines.yaml
+test_data: <PEAL_BASE>/configs/sce_lite_hq/data/copyright_baselines_test.yaml
+student: $PEAL_RUNS/celeba_copyrighttag/Smiling_confounding_copyrighttag/regularized0/classifier_poisoned100/model.cpl
+teacher: $PEAL_RUNS/celeba_copyrighttag/Smiling_confounding_copyrighttag/regularized0/classifier_unpoisoned/model.cpl
+base_dir: $PEAL_RUNS/sce_lite_hq/baselines/copyright_dime
+task:
+  y_selection: [Smiling]

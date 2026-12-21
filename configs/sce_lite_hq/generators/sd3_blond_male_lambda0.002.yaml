@@ -1,0 +1,26 @@
+category                : generator
+generator_type          : DiffusionGenerator
+data                    : <PEAL_BASE>/configs/cfkd_experiments/data/celeba.yaml
+base_path               : $PEAL_RUNS/sce_lite_hq/stable_diffusion3
+seed                    : 0
+batch_size              : 2
+grad_threshold          : 0.05
+guided_iterations       : 99999
+l1_loss                 : 0.002
+l2_loss                 : 0.002
+lr_sigma_power          : 1.0
+mask_revert_bounds      : [0.1, 0.9]
+parameters_manifold_smoothing:
+  n_samples             : 4
+  strength              : 0.3
+  num_inference_steps   : 1
+  prompt                : null
+  guidance_scale        : null
+  exact_traj_grad       : true
+  antithetic            : true
+paramters_smoothdiff:
+  n_samples             : 20
+  std                   : 0.2
+  use_noise_level       : false
+exclusion_inpaint       : 0.3
+mask_downsample         : nearest

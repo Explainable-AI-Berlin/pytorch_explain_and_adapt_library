@@ -1,0 +1,10 @@
+explainer_type: ACE
+category: explainer
+clustering_strategy: highest_activation
+dist_l1: 0.001
+merge_clusters: best
+num_attempts: 2
+sampling_inpaint: 0.7
+tracking_level: 3
+use_clustering: false
+y_target_goal_confidence: 1.1

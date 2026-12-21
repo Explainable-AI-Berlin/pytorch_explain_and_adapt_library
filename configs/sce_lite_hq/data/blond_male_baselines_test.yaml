@@ -1,0 +1,7 @@
+confounding_factors: [Blond_Hair, Male]
+dataset_class: CelebADataset
+dataset_path: $PEAL_DATA/celeba
+downsize: Resize
+num_samples: 202599
+output_size: [40]
+output_type: multiclass

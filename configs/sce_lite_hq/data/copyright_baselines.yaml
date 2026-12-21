@@ -1,0 +1,10 @@
+confounder_probability: 1.0
+confounding_factors: [Smiling, Confounder]
+dataset_path: $PEAL_DATA/celeba_copyrighttag
+delimiter: null
+has_hints: true
+num_samples: 87000
+output_size: [41]
+output_type: multiclass
+set_negative_to_zero: false
+split: [0.9, 1.0]
