@@ -1,0 +1,16 @@
+# python run_cfkd.py --config "<PEAL_BASE>/configs/sce_lite_hq/adaptors/baselines/camelyon17_sce.yaml"
+adaptor_type: CFKD
+category: adaptor
+batch_size: 4
+calculate_group_accuracies: true
+tracking_level: 3
+generator: <PEAL_BASE>/configs/sce_lite_hq/generators/ddpm_camelyon17_t66.yaml
+explainer: <PEAL_BASE>/configs/sce_lite_hq/explainers/sce_camelyon17.yaml
+training: <PEAL_BASE>/configs/sce_lite_hq/training/baselines_finetuning.yaml
+data: <PEAL_BASE>/configs/sce_lite_hq/data/camelyon17_baselines.yaml
+test_data: <PEAL_BASE>/configs/sce_lite_hq/data/camelyon17_baselines_test.yaml
+student: $PEAL_RUNS/camelyon17/classifier_poisoned100/model.cpl
+teacher: $PEAL_RUNS/camelyon17/classifier_unpoisoned/model.cpl
+base_dir: $PEAL_RUNS/sce_lite_hq/baselines/camelyon17_sce
+task:
+  y_selection: [tumor]

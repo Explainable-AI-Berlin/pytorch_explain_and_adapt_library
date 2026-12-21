@@ -20,6 +20,7 @@ from zennit.rules import Epsilon
 from zennit.types import Convolution
 from zennit.torchvision import ResNetCanonizer
 import copy
+import hashlib
 import math
 import os
 import types
@@ -38,8 +39,9 @@ from zennit.core import BasicHook
 from peal.training.trainers import distill_predictor
 from diffusers import StableDiffusion3Pipeline
 from peal.architectures.interfaces import TaskConfig
-from peal.generators.interfaces import EditCapableGenerator
-from peal.global_utils import generate_smooth_mask
+from peal.generators.interfaces import InvertibleGenerator, EditCapableGenerator
+from peal.generators.latent_masking import downsample_mask
+from peal.global_utils import load_yaml_config, generate_smooth_mask
 from peal.data.dataset_factory import get_datasets
 from typing import Union, Tuple
 from peal.generators.interfaces import GeneratorConfig, ExplainerConfig
@@ -69,50 +71,10 @@ _DEBUG_DIR = os.path.join(os.environ.get("PEAL_RUNS", "peal_runs"), "debug")
 
 
 class DiffusionGeneratorConfig(GeneratorConfig):
-    """Configuration of the Stable Diffusion 3 based ``DiffusionGenerator``.
-
-    The fields fall into four groups. The LoRA fine-tuning arguments
-    (``pretrained_model_name_path``, ``revision``, ``train_batch_size``,
-    ``num_train_epochs``, ``learning_rate``, ``mixed_precision`` ...) mirror the
-    command line of the diffusers text-to-image LoRA script and are forwarded to
-    ``lora_finetune`` by ``DiffusionGenerator.train_model``. The sampling fields
-    (``prompt``, ``steps_number``, ``guidance_scale``, ``shift``, ``strength``,
-    ``offload_cpu``) control the SD3 pipeline. The counterfactual fields select and
-    tune the edit loop: ``method`` (``FastDime``, ``fastdime2``, ``fastdime2+``,
-    ``fastdime_ddpm``, ``fastdime_ddpm2`` or ``ddpm_inversion``),
-    ``gradient_smoothing`` (``distilled``, ``vanilla``, ``lrp``, ``smoothdiff``,
-    ``smoothgrad``, ``manifold_aware``, ``integrated_gradient``,
-    ``smooth_integrated_gradient``, ``smoothgrad_integrated_gradient`` or
-    ``deep_lift``), the guidance weights ``classifier_scale``, ``l1_loss``,
-    ``l2_loss``, ``use_logits``, ``grad_threshold``, ``warmup_steps``,
-    ``use_momentum`` and the masking switches ``self_optimized_masking`` and
-    ``use_gussian_blur_masking``. The ``parameters_*`` dictionaries hold the
-    keyword arguments of the individual smoothing methods and
-    ``parameters_rewight`` the multipliers applied on retry attempts when
-    ``adjust_parameters`` is set.
-
-    Attributes
-    ----------
-    generator_type : str
-        Always ``"DiffusionGenerator"``; used by the generator factory.
-    data : DataConfig
-        Dataset config from which the train/val datasets and the input size
-        (``data.input_size``) are taken.
-    base_path : str
-        Run directory (``$PEAL_RUNS/stable_diffusion3`` by default) that holds the
-        written ``config.yaml``, the cached IG baseline and the LoRA outputs.
-    task_config : TaskConfig or None
-        If given, overrides the task config of the training dataset.
-    """
+    """Config of the Stable Diffusion 3 counterfactual generator."""
 
     generator_type: str = "DiffusionGenerator"
-    """
-    The type of generator that shall be used.
-    """
     data: DataConfig = DataConfig()
-    """
-    The config of the data.
-    """
     revision: Union[str, type(None)] = None
     base_path: str = "$PEAL_RUNS/stable_diffusion3"
     variant: Union[str, type(None)] = None
@@ -148,8 +110,8 @@ class DiffusionGeneratorConfig(GeneratorConfig):
     offload_cpu: bool = False
     guidance_scale: float = 0.0
     joint_attention_kwargs: Union[dict, type(None)] = None
-    prompt: str = """ """
-    steps_number: int = 15
+    prompt: str = f""" """
+    steps_number: int = 20
     strength: float = 1.0
     guided_iterations: int = 9999999
     classifier_scale: float = 5.0
@@ -158,35 +120,61 @@ class DiffusionGeneratorConfig(GeneratorConfig):
     pretrained_model_name_path: Union[str, type(None)] = (
         "stabilityai/stable-diffusion-3-medium-diffusers"
     )
-    # None: use whatever Hugging Face login the user already has ($HF_TOKEN or
-    # `huggingface-cli login`). Set it only to store a token of your own.
     HUGGING_FACE_TOKEN: Union[str, type(None)] = None
     enable_grade: bool = True
     self_optimized_masking: bool = True
+    phase1_in_exclusion: bool = True
+    fixed_attempt_seed: bool = False
     use_logits: bool = True
     method: str = "FastDime"
-    shift: float = 3.0
+    shift: float = 1.0
     grad_threshold: float = 0.1
     warmup_steps: int = 0
     use_gussian_blur_masking: bool = True
+    masking_mode: str = "fastdime"
+    lr_sigma_power: float = 0.0
+    lr_sigma_form: str = "ratio"
+    lr_schedule_renormalize: bool = True
+    mask_gaussian_sigma: float = 2.0
+    mask_downsample: str = "nearest"
+    mask_space: str = "latent"
+    mask_signal: str = "gradient"
+    mask_signal_ema: float = 0.5
+    mask_revert_bounds: list = [0.0, 1.0]
+    mask_threshold_mode: str = "mass"
+    exclusion_inpaint: Union[float, None] = None
+    mask_channel_norm: bool = False
+    mask_topk_ratio: float = 0.05
+    mask_clip_sigma: float = 3.0
+    mask_blur_kernel: int = 5
+    mask_blur_sigma: float = 3.0
     adjust_parameters: bool = False
     parameters_rewight: dict = {"lr": 0.5, "l1": 10e02, "l2": 10e-2, "temperature": 1.5}
     paramters_smoothdiff: dict = {"n_samples": 20, "std": 0.5, "use_noise_level": False}
     parameters_manifold_smoothing: dict = {
         "n_samples": 20,
         "strength": 0.3,
-        "num_inference_steps": None,
+        "num_inference_steps": 1,
         "prompt": None,
         "guidance_scale": None,
+        "exact_traj_grad": True,
+        "antithetic": True,
+        "grad_chunk": None,
     }
     parameters_integrated_grad: dict = {
         "n_steps": 50,
         "baseline": None,
+        "prompt": None,
         "batch_size": 9,
         "height": 128,
         "width": 128,
     }
-    gradient_smoothing: str = "distilled"
+    parameters_path_integrated_grad: dict = {
+        "n_path_points": 8,
+        "include_current": True,
+    }
+    parameters_manifold_latent_noise: dict = {"n_samples": 20, "noise_std": 0.5}
+    gradient_smoothing: str = "manifold_aware"
     use_momentum: bool = False
 
 
@@ -342,6 +330,44 @@ class LatentToClassification(nn.Module):
         return classification
 
 
+def _correlated_latent_noise(x_in: torch.Tensor, blur_sigma: float) -> torch.Tensor:
+    """Unit-variance noise field for manifold_latent_noise_smoothing/-smoothdiff's neighbor sampling."""
+    eps = torch.randn_like(x_in)
+    if not blur_sigma or blur_sigma <= 0:
+        return eps
+
+    radius = max(1, int(round(3 * blur_sigma)))
+    coords = torch.arange(-radius, radius + 1, device=x_in.device, dtype=x_in.dtype)
+    kernel_1d = torch.exp(-(coords**2) / (2 * blur_sigma**2))
+    kernel_1d = kernel_1d / kernel_1d.sum()
+    kernel_2d = torch.outer(kernel_1d, kernel_1d)
+    channels = x_in.shape[1]
+    kernel = kernel_2d.expand(channels, 1, *kernel_2d.shape).contiguous()
+
+    blurred = F.conv2d(eps, kernel, padding=radius, groups=channels)
+    blurred = blurred / (blurred.std() + 1e-8)
+    return blurred
+
+
+def _tiled_sample_noise(
+    reference: torch.Tensor, n_samples: int, antithetic: bool = False
+) -> torch.Tensor:
+    """Noise for a latent batch that is tiled n_samples times."""
+    batch = reference.shape[0]
+    shape = reference.shape[1:]
+    kwargs = {"device": reference.device, "dtype": reference.dtype}
+
+    if not antithetic or n_samples < 2:
+        return torch.randn(n_samples * batch, *shape, **kwargs)
+
+    half = n_samples // 2
+    eps = torch.randn(half * batch, *shape, **kwargs)
+    parts = [eps, -eps]
+    if n_samples % 2:
+        parts.append(torch.randn(batch, *shape, **kwargs))
+    return torch.cat(parts, dim=0)
+
+
 class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
     """Stable Diffusion 3 generator that edits images by guided denoising.
 
@@ -441,6 +467,8 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         ).to(device)
         self.prompt = self.config.prompt
         self.self_optamized_masking = self.config.self_optimized_masking
+        self.phase1_in_exclusion = getattr(self.config, "phase1_in_exclusion", True)
+        self.fixed_attempt_seed = getattr(self.config, "fixed_attempt_seed", False)
         self.steps_number = self.config.steps_number
         self.guidance_scale = self.config.guidance_scale
         self.classifier_free_guidance = True if self.guidance_scale > 0.0 else False
@@ -461,6 +489,32 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         self.predictor_dataset = predictor_dataset
         self.warmup_steps = self.config.warmup_steps
         self.use_gussian_blur_masking = self.config.use_gussian_blur_masking
+        self.lr_sigma_power = getattr(self.config, "lr_sigma_power", 0.0)
+        self.lr_sigma_form = getattr(self.config, "lr_sigma_form", "ratio")
+        self.lr_schedule_renormalize = getattr(
+            self.config, "lr_schedule_renormalize", True
+        )
+        self.masking_mode = getattr(self.config, "masking_mode", "fastdime")
+        self.mask_gaussian_sigma = getattr(self.config, "mask_gaussian_sigma", 2.0)
+        self.mask_downsample = getattr(self.config, "mask_downsample", "nearest")
+        self.mask_space = getattr(self.config, "mask_space", "pixel")
+        self.mask_threshold_mode = getattr(
+            self.config, "mask_threshold_mode", "relative_max"
+        )
+        self.mask_channel_norm = getattr(self.config, "mask_channel_norm", False)
+        self.exclusion_inpaint = getattr(self.config, "exclusion_inpaint", None)
+        self.path_integrated_grad_parameters = getattr(
+            self.config, "parameters_path_integrated_grad", {}
+        )
+        self._x0_path = None
+        self.mask_signal = getattr(self.config, "mask_signal", "difference")
+        self.mask_signal_ema = getattr(self.config, "mask_signal_ema", 0.0)
+        self.mask_revert_bounds = getattr(self.config, "mask_revert_bounds", [0.0, 1.0])
+        self._mask_signal_state = None
+        self.mask_topk_ratio = getattr(self.config, "mask_topk_ratio", 0.05)
+        self.mask_clip_sigma = getattr(self.config, "mask_clip_sigma", 3.0)
+        self.mask_blur_kernel = getattr(self.config, "mask_blur_kernel", 5)
+        self.mask_blur_sigma = getattr(self.config, "mask_blur_sigma", 3.0)
         self.adjust_parameters = self.config.adjust_parameters
         self.parameters_rewight = self.config.parameters_rewight
         self.gradient_smoothing = self.config.gradient_smoothing
@@ -468,9 +522,16 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         self._sample_id = 0
         self.smoothdiff_parameters = self.config.paramters_smoothdiff
         self.manifold_smoothing_parameters = self.config.parameters_manifold_smoothing
+        self.manifold_latent_noise_parameters = (
+            self.config.parameters_manifold_latent_noise
+        )
+        self.mixup_latent_parameters = (
+            getattr(self.config, "parameters_mixup_latent", None) or {}
+        )
         self.parameters_integrated_grad = self.config.parameters_integrated_grad
         self.base_path = None
         self.baseline = None
+        self._baseline_cache = {}
         self.use_momentum = self.config.use_momentum
         _log.info("%s", "initializing generator done!")
 
@@ -894,29 +955,6 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
     def encode(
         self, x: torch.tensor, t: float = 1.0, stochastic=None, num_steps=None
     ) -> torch.tensor:
-        """Encode an image and noise its latent to the sigma reached at time ``t``.
-
-        This is the forward half of an SD3 img2img edit: the VAE latent is mixed
-        with Gaussian noise as ``sigma * eps + (1 - sigma) * z`` where ``sigma`` is
-        the largest value of the schedule ending at ``t * 1000``. A DDIM-style
-        deterministic inversion exists in the source only as a commented block.
-
-        Parameters
-        ----------
-        x : torch.Tensor
-            Images of shape ``(B, 3, H, W)`` in ``[0, 1]``.
-        t : float, optional
-            Edit strength in ``[0, 1]``; ``1.0`` noises to pure noise.
-        stochastic : object, optional
-            Unused.
-        num_steps : int, optional
-            Unused; the schedule length is ``self.steps_number``.
-
-        Returns
-        -------
-        torch.Tensor
-            Noised latent of shape ``(B, 16, h, w)`` with ``requires_grad`` set.
-        """
         sigmas = self.prepare_time_steps(
             num_inference_steps=self.steps_number, end_time=t * 1000, shift=self.shift
         )
@@ -971,13 +1009,10 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             Decoded image of shape ``(1, 3, H, W)`` in ``[0, 1]``.
         """
         torch.cuda.empty_cache()
+        num_inference_steps = num_steps or self.steps_number
         sigmas = self.prepare_time_steps(
-            self.steps_number, end_time=t * 1000, shift=self.shift
+            num_inference_steps, end_time=t * 1000, shift=self.shift
         )
-        # sigmas, num_inference_steps = self.adjust_time_steps_img_2_img(
-        #     self.steps_number, self.strength, sigmas, encoding=False
-        # )
-        num_inference_steps = num_steps
         sigmas = sigmas.to(z[0].device)
         prompt = self.prompt
         # prompt = " "
@@ -987,9 +1022,17 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             pooled_prompt_embeds,
             negative_pooled_prompt_embeds,
         ) = self.pipe.encode_prompt(prompt, prompt, prompt, device=z[0].device)
-        z_t = z[0]
+        z_t = z if isinstance(z, torch.Tensor) else z[0]
         if z_t.dim() < 4:
             z_t = z_t.unsqueeze(0)
+        if prompt_embeds.shape[0] == 1 and z_t.shape[0] > 1:
+            batch = z_t.shape[0]
+            prompt_embeds = prompt_embeds.expand(batch, -1, -1)
+            pooled_prompt_embeds = pooled_prompt_embeds.expand(batch, -1)
+            negative_prompt_embeds = negative_prompt_embeds.expand(batch, -1, -1)
+            negative_pooled_prompt_embeds = negative_pooled_prompt_embeds.expand(
+                batch, -1
+            )
         if guidance_scale:
             z_t = torch.cat([z_t] * 2)
             prompt_embeds = torch.cat([negative_prompt_embeds, prompt_embeds], dim=0)
@@ -1095,7 +1138,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
 
         Notes
         -----
-        Writes debug images to the relative path ``utils/delete_me/``.
+        Writes debug images to ``_DEBUG_DIR`` (``$PEAL_RUNS/debug``).
         """
         do_classifier_free_guidance = True if self.guidance_scale > 0.0 else False
         # timesteps
@@ -1154,7 +1197,6 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             )
         # to_pil = ToPILImage()
         # to_pil(boolmask.squeeze(0)).resize((256, 256)).save(
-        #     "utils/delete_me/boolmask.png"
         # )
         masked_x = x * (boolmask < inpaint)
         height, width = self.config.data.input_size[1:]
@@ -1166,7 +1208,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         # print(latent_mask.shape)
         masked_image_latent = self.latent_encoder(masked_x)
         self.latent_decoder(masked_image_latent, img=True).resize((256, 256)).save(
-            "utils/delete_me/masked_image.png"
+            f"{_DEBUG_DIR}/masked_image.png"
         )
         boolmask_latent = (
             torch.cat([boolmask_latent] * 2)
@@ -1219,7 +1261,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                     1 - init_mask.to(self.device)
                 ) * init_latents_proper + init_mask.to(self.device) * latent
                 self.latent_decoder(latent, img=True).resize((256, 256)).save(
-                    f"utils/delete_me/latent{i}.png"
+                    f"{_DEBUG_DIR}/latent{i}.png"
                 )
             except:
                 raise
@@ -1361,9 +1403,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         # pixel_grad = x_img.grad
         if threshold:
             max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
-            # max_values = grads.abs().max()
-            grads[grads < threshold * max_values] = 0.0
-            grads[grads > (1 - threshold) * max_values] = 0.0
+            grads[grads.abs() < threshold * max_values] = 0.0
         return grads, pixel_grad
 
     @torch.enable_grad()
@@ -1642,9 +1682,9 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         for i, layer_name in enumerate(relevant_layers):
             if i == 0:
                 # First and last layers: use Epsilon rule
-                name_map.append((layer_name, Epsilon(epsilon=0)))
+                name_map.append(((layer_name,), Epsilon(epsilon=0)))
             elif i == total_layers - 1:
-                name_map.append((layer_name, EpsilonGradientOnly(epsilon=0)))
+                name_map.append(((layer_name,), EpsilonGradientOnly(epsilon=0)))
             else:
                 # Intermediate layers: use Gamma with linear decay
                 # progress = (i - 1) / max(total_layers - 2, 1)  # Avoid division by zero
@@ -1674,45 +1714,11 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         resize,
         predictor_img_size,
         threshold,
+        s=1.0,
+        match_gradient_norm=True,
         **kwargs,
     ):
-        """Layer-wise relevance propagation of the source-class score into the latent.
-
-        The decoded image is attributed with zennit (``Gradient`` attributor,
-        ``ResNetCanonizer`` and the composite from ``get_dynamic_gamma_composite``)
-        for a one-hot output of ``source_class``. The resulting pixel relevance is
-        then propagated through the VAE decoder with ``torch.autograd.grad`` to
-        obtain a latent-space "gradient" that the FastDiME loop can apply.
-
-        Parameters
-        ----------
-        x_t : torch.Tensor
-            Latent ``(B, 16, h, w)`` or image when ``resize`` is ``True``.
-        y : torch.Tensor
-            Target classes; only its length is used here.
-        source_class : int or list[int]
-            Class whose relevance is propagated.
-        classifier : nn.Module
-            ResNet-like classifier.
-        resize : bool
-            If ``True`` skip the VAE decoding.
-        predictor_img_size : tuple[int, int]
-            Input size of the classifier.
-        threshold : float or None
-            Same sparsification as in ``clean_multiclass_cond_fn``.
-        **kwargs
-            ``generator_to_classifier`` callable.
-
-        Returns
-        -------
-        tuple[torch.Tensor, torch.Tensor]
-            Latent gradient and pixel-space relevance.
-
-        Notes
-        -----
-        The one-hot target is moved to ``"cuda"`` unconditionally.
-        """
-
+        """Layer-wise relevance propagation, pulled back into the latent."""
         # latent_classifier = self.create_latent_classifier(classifier=classifier)
         x_in = nn.Parameter(x_t.detach(), requires_grad=True)
         generator_to_classifier = kwargs.get("generator_to_classifier", None)
@@ -1755,9 +1761,10 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             attributor = Gradient(model=modified_model, composite=composite)
             output = modified_model(x_img)
             num_classes = output.shape[1]
+            target = y if torch.is_tensor(y) else torch.as_tensor(y)
             prediction_score = torch.eye(num_classes, device=output.device)[
-                [source_class]
-            ].to("cuda")
+                target.reshape(-1).to(output.device)
+            ]
 
             output_relevance_pixel_space, input_relevance_pixel_space = attributor(
                 x_img, prediction_score
@@ -1771,47 +1778,47 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             #     input_relevance_pixel_space,
             #     "<PEAL_BASE>/explanations/lrp",
             # )
-            output = -output[range(len(y)), y]
-            grads = torch.autograd.grad(
-                x_img, x_in, grad_outputs=input_relevance_pixel_space
-            )[0]
-            if threshold:
-                max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
-                # max_values = grads.abs().max()
-                grads[grads < threshold * max_values] = 0.0
-                grads[grads > (1 - threshold) * max_values] = 0.0
-            latent_relevance = x_in.grad
+            grads = (
+                -s
+                * torch.autograd.grad(
+                    x_img, x_in, grad_outputs=input_relevance_pixel_space
+                )[0]
+            )
+
+        if match_gradient_norm:
+            reference, _ = self.clean_multiclass_cond_fn(
+                x_t=x_t,
+                y=y,
+                resize=resize,
+                classifier=classifier,
+                s=s,
+                predictor_img_size=predictor_img_size,
+                threshold=None,
+                **kwargs,
+            )
+            scale = reference.norm() / (grads.norm() + 1e-12)
+            grads = grads * scale
+
+        if threshold:
+            max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
+            grads[grads.abs() < threshold * max_values] = 0.0
         return grads, input_relevance_pixel_space
 
     @torch.no_grad()
-    def generate_baseline(self, height: int, width: int, batch_size: int):
-        """Create (or load) the mean SD3 sample used as attribution baseline.
-
-        ``batch_size`` images are sampled from the pipeline with the configured
-        prompt, resized to 256x256 if larger, averaged into one image and cached
-        at ``<base_path>/baselines/baseline.pt`` next to a collage PNG.
-
-        Parameters
-        ----------
-        height, width : int
-            Sampling resolution.
-        batch_size : int
-            Number of samples to average.
-
-        Returns
-        -------
-        torch.Tensor
-            Baseline image of shape ``(1, 3, H, W)``.
-        """
+    def generate_baseline(self, height: int, width: int, batch_size: int, prompt=None):
+        """Mean of `batch_size` images sampled from the pipeline."""
+        prompt = self.prompt if prompt is None else prompt
+        tag = hashlib.md5(f"{prompt}|{height}x{width}".encode()).hexdigest()[:10]
         baseline_dir = os.path.join(self.base_path, "baselines")
-        baseline_path = os.path.join(baseline_dir, "baseline.pt")
+        baseline_path = os.path.join(baseline_dir, f"baseline_{tag}.pt")
         if os.path.exists(baseline_path):
             _log.info("%s", f"Loading existing baseline from {baseline_path}")
             baseline = torch.load(baseline_path, map_location=self.device)
             return baseline
 
+        print(f"Generating IG baseline from prompt {prompt!r} ({batch_size} samples)")
         images = self.pipe(
-            prompt=self.prompt,
+            prompt=prompt,
             height=height,
             width=width,
             num_images_per_prompt=batch_size,
@@ -1820,14 +1827,31 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         if height > 256 or width > 256:
             images = transforms.Resize((256, 256))(images)
 
-        os.makedirs(baseline_dir, exist_ok=True)
-        filename = os.path.join(baseline_dir, "baseline_collages.png")
         baseline = images.mean(dim=0, keepdim=True)
-        torch.save(baseline, baseline_path)
-        collages = torch.cat([images, baseline], dim=0)
-        nrows = int(math.ceil(math.sqrt(batch_size + 1)))
-        torchvision.utils.save_image(collages, fp=filename, nrow=nrows)
+        try:
+            os.makedirs(baseline_dir, exist_ok=True)
+            torch.save(baseline, baseline_path)
+            collages = torch.cat([images, baseline], dim=0)
+            nrows = int(math.ceil(math.sqrt(batch_size + 1)))
+            torchvision.utils.save_image(
+                collages,
+                fp=os.path.join(baseline_dir, f"baseline_collages_{tag}.png"),
+                nrow=nrows,
+            )
+        except OSError as error:
+            print(f"Could not cache the IG baseline under {baseline_dir}: {error}")
         return baseline
+
+    def resolve_baseline(self, baseline, height, width, batch_size, prompt=None):
+        """One place for the baseline every attribution method shares."""
+        if baseline is not None:
+            return baseline
+        key = (prompt if prompt is not None else self.prompt, height, width)
+        if key not in self._baseline_cache:
+            self._baseline_cache[key] = self.generate_baseline(
+                height, width, batch_size, prompt=prompt
+            )
+        return self._baseline_cache[key]
 
     def _create_deeplift_compatible_resnet(self, original_model):
         """
@@ -1992,11 +2016,9 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         x_img = generator_to_classifier(x_img) if generator_to_classifier else x_img
         x_img = transforms.Resize(predictor_img_size)(x_img)
 
-        if baseline is None and self.baseline is None:
-            baseline = self.generate_baseline(height, width, batch_size)
-            self.baseline = baseline
-        elif baseline is None:
-            baseline = self.baseline
+        baseline = self.resolve_baseline(
+            baseline, height, width, batch_size, prompt=kwargs.get("prompt")
+        )
         if baseline.shape[1:] != x_img.shape[1:]:
             baseline = transforms.Resize((x_img.shape[2:]))(baseline)
             baseline = baseline.to(x_img.device)
@@ -2029,6 +2051,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         batch_size: int,
         model: nn.Module,
         Noise_tunnel=None,
+        prompt=None,
         **kwargs,
     ):
         """Integrated gradients of ``-s * logit[y]`` along a straight path.
@@ -2065,13 +2088,9 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             Attribution of the same shape as ``inputs``.
         """
         model.eval()
-        if baseline is None and self.baseline is None:
-            baseline = self.generate_baseline(height, width, batch_size)
-            self.baseline = baseline
-        elif baseline is None and self.baseline is not None:
-            baseline = self.baseline
-        else:
-            baseline = torch.zeros_like(inputs)
+        baseline = self.resolve_baseline(
+            baseline, height, width, batch_size, prompt=prompt
+        )
         if baseline.shape[1:] != inputs.shape[1:]:
             baseline = transforms.Resize((inputs.shape[2:]))(baseline)
         scaled_inputs = [
@@ -2311,6 +2330,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         batch_size,
         threshold,
         predictor_img_size,
+        prompt=None,
         **kwargs,
     ):
         """Plain integrated gradients pulled back into the latent.
@@ -2368,6 +2388,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             height=height,
             width=width,
             batch_size=batch_size,
+            prompt=prompt,
         )
         grads = torch.autograd.grad(x_img, x_in, grad_outputs=ig_grads)[0]
         if threshold:
@@ -2377,6 +2398,66 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             # grads[grads > (1 - threshold) * max_values] = 0.0
 
         return grads, ig_grads
+
+    def path_integrated_gradient(
+        self,
+        x_t,
+        y,
+        source_class,
+        s,
+        classifier,
+        resize,
+        threshold,
+        predictor_img_size,
+        n_path_points=8,
+        include_current=True,
+        use_logits=True,
+        **kwargs,
+    ):
+        """Integrated gradients along the sampler's own trajectory."""
+        x_in = nn.Parameter(x_t.detach(), requires_grad=True)
+        generator_to_classifier = kwargs.get("generator_to_classifier", None)
+        classifier.eval()
+
+        if resize:
+            x_img = x_in
+        else:
+            x_img = self.latent_decoder(x_in)
+
+        path = list(self._x0_path or [])
+        if len(path) > n_path_points:
+            step = len(path) / float(n_path_points)
+            path = [path[int(k * step)] for k in range(n_path_points)]
+        points = [point.to(x_in.device).to(x_in.dtype) for point in path]
+        if include_current or not points:
+            points.append(x_t.detach())
+
+        summed = None
+        for point in points:
+            with torch.no_grad():
+                point_img = self.latent_decoder(point)
+            point_img = point_img.detach().requires_grad_(True)
+            to_cls = (
+                generator_to_classifier(point_img)
+                if generator_to_classifier
+                else point_img
+            )
+            to_cls = transforms.Resize(predictor_img_size)(to_cls)
+            y_pred = classifier(to_cls)
+            if not use_logits:
+                y_pred = F.log_softmax(y_pred, dim=1)
+            target = -y_pred[range(len(y)), y] * s
+            point_grad = torch.autograd.grad(target.sum(), point_img)[0]
+            point_grad = -point_grad
+            summed = point_grad if summed is None else summed + point_grad
+
+        attribute = summed / len(points)
+        grads = torch.autograd.grad(x_img, x_in, grad_outputs=attribute)[0]
+
+        if threshold:
+            max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
+            grads[grads.abs() < threshold * max_values] = 0.0
+        return grads, attribute
 
     def smooth_diff_ig(
         self,
@@ -2563,9 +2644,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         reset_statisticcs(model)
         if threshold:
             max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
-            # max_values = grads.abs().max()
-            grads[grads < threshold * max_values] = 0.0
-            # grads[grads > (1 - threshold) * max_values] = 0.0
+            grads[grads.abs() < threshold * max_values] = 0.0
         return grads, attribute
 
     def manifold_aware_smoothing(
@@ -2580,71 +2659,24 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         use_gfm=True,
         prompt=None,
         guidance_scale=None,
-        num_inference_steps=None,
+        num_inference_steps=1,
         resize=False,
         threshold=None,
         predictor_img_size=None,
         height=None,
         use_logits=True,
+        exact_traj_grad=True,
+        antithetic=True,
+        grad_chunk=None,
         **kwargs,
     ):
-        """Average classifier gradients over SD3 img2img resamples of the image.
-
-        For each of ``n_samples`` draws the decoded image is re-noised to strength
-        ``strength`` with ``encode`` and denoised again with ``decode``; the
-        gradient of ``-s * logit[y]`` at the resampled image is collected. The
-        mean gradient is propagated through the VAE decoder into the latent.
-
-        Parameters
-        ----------
-        x_t : torch.Tensor
-            Latent ``(B, 16, h, w)`` or image when ``resize`` is ``True``.
-        y : torch.Tensor
-            Target classes.
-        source_class : object
-            Unused.
-        s : float
-            Loss temperature.
-        classifier : nn.Module
-            Classifier (set to eval mode).
-        n_samples : int, optional
-            Number of resamples.
-        strength : float, optional
-            img2img strength of each resample.
-        use_gfm : bool, optional
-            Unused.
-        prompt : str, optional
-            Unused; ``decode`` always uses ``self.prompt``.
-        guidance_scale : float, optional
-            Classifier-free guidance scale passed to ``decode``.
-        num_inference_steps : int, optional
-            Euler steps per resample; defaults to ``self.steps_number``.
-        resize : bool, optional
-            If ``True`` skip the VAE decoding.
-        threshold : float, optional
-            Zero latent-gradient entries with magnitude below ``threshold * max``.
-        predictor_img_size : tuple[int, int], optional
-            Input size of the classifier.
-        height : int, optional
-            Unused.
-        use_logits : bool, optional
-            Differentiate raw logits instead of log-probabilities.
-        **kwargs
-            ``generator_to_classifier`` callable.
-
-        Returns
-        -------
-        tuple[torch.Tensor, torch.Tensor]
-            Latent gradient and the averaged pixel-space gradient.
-
-        Notes
-        -----
-        ``decode`` only decodes the first element of its input, so the resampled
-        batch has size one.
-        """
+        """Denoised smoothing: noise to level sigma, denoise, classify, average."""
         x_in = nn.Parameter(x_t.detach(), requires_grad=True)
         generator_to_classifier = kwargs.get("generator_to_classifier", None)
         num_inference_steps = num_inference_steps or self.steps_number
+        guidance_scale = (
+            guidance_scale if guidance_scale is not None else self.guidance_scale
+        )
 
         if resize:
             x_img = x_in
@@ -2652,6 +2684,109 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             x_img = self.latent_decoder(x_in)
 
         classifier.eval()
+
+        if (
+            not exact_traj_grad
+            and (num_inference_steps or self.steps_number) == 1
+            and not guidance_scale
+        ):
+            sig = (
+                self.prepare_time_steps(
+                    num_inference_steps=self.steps_number,
+                    end_time=strength * 1000,
+                    shift=self.shift,
+                )
+                .to(x_in.device)
+                .flip(0)[-1]
+            )
+
+            with torch.no_grad():
+                pe, _, ppe, _ = self.pipe.encode_prompt(
+                    self.prompt, self.prompt, self.prompt, device=x_in.device
+                )
+                z0 = x_in.detach()
+                zb = z0.repeat(n_samples, *([1] * (z0.dim() - 1)))
+                eps = _tiled_sample_noise(z0, n_samples, antithetic)
+                zt = eps * sig + (1.0 - sig) * zb
+                tstep = self.rescale_time_step(sig).expand(zt.shape[0])
+                self.pipe.transformer.to(zt.device)
+                noise_pred = self.pipe.transformer(
+                    hidden_states=zt,
+                    timestep=tstep,
+                    encoder_hidden_states=pe.expand(zt.shape[0], -1, -1),
+                    pooled_projections=ppe.expand(zt.shape[0], -1),
+                    joint_attention_kwargs=None,
+                    return_dict=False,
+                )[0]
+                z_den = zt - sig * noise_pred
+                imgs = self.latent_decoder(z_den)
+
+            imgs = imgs.detach().requires_grad_(True)
+            i2c = generator_to_classifier(imgs) if generator_to_classifier else imgs
+            i2c = transforms.Resize(predictor_img_size)(i2c)
+            y_pred = classifier(i2c)
+            if not use_logits:
+                y_pred = F.log_softmax(y_pred, dim=1)
+            yy = y.repeat(n_samples)
+            tgt = -y_pred[range(y_pred.shape[0]), yy] * s
+            pix = torch.autograd.grad(tgt.sum(), imgs)[0]
+            attribute = pix.view(n_samples, -1, *pix.shape[1:]).mean(dim=0)
+
+            x_img_c = self.latent_decoder(x_in)
+            grads = torch.autograd.grad(x_img_c, x_in, grad_outputs=attribute)[0]
+            if threshold:
+                mx = grads.abs().amax(dim=(2, 3), keepdim=True)
+                grads[grads.abs() < threshold * mx] = 0.0
+            return grads, attribute
+
+        if exact_traj_grad:
+            sig = (
+                self.prepare_time_steps(
+                    num_inference_steps=self.steps_number,
+                    end_time=strength * 1000,
+                    shift=self.shift,
+                )
+                .to(x_in.device)
+                .flip(0)[-1]
+            )
+
+            batch = x_in.shape[0]
+            eps_all = _tiled_sample_noise(x_in, n_samples, antithetic)
+            chunk = max(1, min(int(grad_chunk or n_samples), n_samples))
+            lg_sum, pg_parts = None, []
+            for start in range(0, n_samples, chunk):
+                k = min(chunk, n_samples - start)
+                eps_c = eps_all[start * batch : (start + k) * batch]
+                zb_c = x_in.repeat(k, *([1] * (x_in.dim() - 1)))
+                z_t_c = eps_c * sig + (1.0 - sig) * zb_c
+                sampled_c = self.decode(
+                    guidance_scale=guidance_scale,
+                    z=z_t_c,
+                    t=strength,
+                    num_steps=num_inference_steps,
+                )
+                s2c = (
+                    generator_to_classifier(sampled_c)
+                    if generator_to_classifier
+                    else sampled_c
+                )
+                s2c = transforms.Resize(predictor_img_size)(s2c)
+                y_pred = classifier(s2c)
+                if not use_logits:
+                    y_pred = F.log_softmax(y_pred, dim=1)
+                y_rep = y.repeat(k)
+                tgt = -y_pred[range(y_pred.shape[0]), y_rep] * s
+                lg_c, pg_c = torch.autograd.grad(tgt.sum(), [x_in, sampled_c])
+                lg_sum = lg_c if lg_sum is None else lg_sum + lg_c
+                pg_parts.append(pg_c.detach())
+                del sampled_c, s2c, y_pred, tgt, lg_c, pg_c, z_t_c, zb_c
+            pg = torch.cat(pg_parts, dim=0)
+            grads = lg_sum / n_samples
+            attribute = pg.view(n_samples, -1, *pg.shape[1:]).mean(dim=0)
+            if threshold:
+                mx = grads.abs().amax(dim=(2, 3), keepdim=True)
+                grads[grads.abs() < threshold * mx] = 0.0
+            return grads, attribute
 
         grads_list = []
         for _ in range(n_samples):
@@ -2684,9 +2819,388 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
 
             grads_list.append(sample_grad)
 
-            attribute = torch.stack(grads_list).mean(dim=0)
+        attribute = torch.stack(grads_list).mean(dim=0)
 
         grads = torch.autograd.grad(x_img, x_in, grad_outputs=attribute)[0]
+
+        if threshold:
+            max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
+            grads[grads.abs() < threshold * max_values] = 0.0
+
+        return grads, attribute
+
+    def cone_denoised_smoothing(
+        self,
+        x_t,
+        y,
+        source_class,
+        s,
+        classifier,
+        n_samples=20,
+        strength=0.3,
+        cone_angle_deg=30.0,
+        num_inference_steps=None,
+        guidance_scale=None,
+        resize=False,
+        threshold=None,
+        predictor_img_size=None,
+        use_logits=True,
+        **kwargs,
+    ):
+        """Cone projection (Augustin et al. 2022) with a TRAINING-FREE robust model."""
+        v_grad, v_pix = self.clean_multiclass_cond_fn(
+            x_t=x_t,
+            y=y,
+            source_class=source_class,
+            s=s,
+            classifier=classifier,
+            resize=resize,
+            threshold=None,
+            predictor_img_size=predictor_img_size,
+            use_logits=use_logits,
+            **kwargs,
+        )
+        w_grad, w_pix = self.manifold_aware_smoothing(
+            x_t=x_t,
+            y=y,
+            source_class=source_class,
+            s=s,
+            classifier=classifier,
+            n_samples=n_samples,
+            strength=strength,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            resize=resize,
+            threshold=None,
+            predictor_img_size=predictor_img_size,
+            use_logits=use_logits,
+            **kwargs,
+        )
+
+        b = v_grad.shape[0]
+        v = v_grad.reshape(b, -1)
+        w = w_grad.reshape(b, -1)
+        w_norm = w.norm(dim=1, keepdim=True)
+        vu = v / (v.norm(dim=1, keepdim=True) + 1e-12)
+        wu = w / (w_norm + 1e-12)
+
+        alpha = math.radians(cone_angle_deg)
+        cos_wv = (wu * vu).sum(dim=1, keepdim=True)
+        perp = wu - cos_wv * vu
+        perp = perp / (perp.norm(dim=1, keepdim=True) + 1e-12)
+        u = math.sin(alpha) * perp + math.cos(alpha) * vu
+        proj = (u * wu).sum(dim=1, keepdim=True) * u
+
+        outside = cos_wv < math.cos(alpha)
+        out = torch.where(outside, proj, wu) * w_norm
+        grads = out.reshape_as(v_grad)
+
+        if threshold:
+            mx = grads.abs().amax(dim=(2, 3), keepdim=True)
+            grads[grads.abs() < threshold * mx] = 0.0
+        return grads, w_pix
+
+    def manifold_latent_noise_smoothing(
+        self,
+        x_t,
+        y,
+        source_class,
+        s,
+        classifier,
+        n_samples=20,
+        noise_std=0.5,
+        noise_blur_sigma=0.0,
+        exact_latent_grad=False,
+        resize=False,
+        threshold=None,
+        predictor_img_size=None,
+        use_logits=True,
+        **kwargs,
+    ):
+        """SmoothGrad-style manifold-aware smoothing, but sampling neighbors by adding Gaussian noise directly to the latent (x_t is already a latent here, so no encode step is needed) and decoding once -- no diffusion denoising loop, no text conditioning."""
+        x_in = nn.Parameter(x_t.detach(), requires_grad=True)
+        generator_to_classifier = kwargs.get("generator_to_classifier", None)
+
+        classifier.eval()
+
+        grads_list = []
+        pixel_grads_list = []
+        for _ in range(n_samples):
+            with torch.no_grad():
+                noise = _correlated_latent_noise(x_in, noise_blur_sigma)
+
+            if exact_latent_grad:
+                noisy_latent = x_in + noise_std * noise
+                sampled = self.latent_decoder(noisy_latent)
+            else:
+                with torch.no_grad():
+                    noisy_latent = x_in.detach() + noise_std * noise
+                    sampled = self.latent_decoder(noisy_latent)
+                sampled = sampled.detach().requires_grad_(True)
+
+            sampled_to_cls = (
+                generator_to_classifier(sampled) if generator_to_classifier else sampled
+            )
+            sampled_to_cls = transforms.Resize(predictor_img_size)(sampled_to_cls)
+
+            y_pred = classifier(sampled_to_cls)
+            if not use_logits:
+                y_pred = F.log_softmax(y_pred, dim=1)
+            y_pred_target = -y_pred[range(len(y)), y] * s
+
+            if exact_latent_grad:
+                latent_grad, sample_grad = torch.autograd.grad(
+                    y_pred_target.sum(), [x_in, sampled], retain_graph=False
+                )
+                grads_list.append(latent_grad)
+            else:
+                sample_grad = torch.autograd.grad(
+                    y_pred_target.sum(), sampled, retain_graph=False
+                )[0]
+            pixel_grads_list.append(sample_grad)
+
+        attribute = torch.stack(pixel_grads_list).mean(dim=0)
+
+        if exact_latent_grad:
+            grads = torch.stack(grads_list).mean(dim=0)
+        else:
+            x_img = self.latent_decoder(x_in)
+            grads = torch.autograd.grad(x_img, x_in, grad_outputs=attribute)[0]
+
+        if threshold:
+            max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
+            grads[grads.abs() < threshold * max_values] = 0.0
+
+        return grads, attribute
+
+    def manifold_latent_noise_smoothdiff(
+        self,
+        x_t,
+        y,
+        source_class,
+        s,
+        classifier,
+        n_samples=20,
+        noise_std=0.5,
+        noise_blur_sigma=0.0,
+        resize=False,
+        threshold=None,
+        predictor_img_size=None,
+        use_logits=True,
+        **kwargs,
+    ):
+        """SmoothDiff-style manifold-aware smoothing: instead of averaging final gradients over latent-noise samples (see manifold_latent_noise_smoothing above), average the *local derivative* at each nonlinear layer over no-grad forward passes on the sampled neighbors, then do a single backward pass at the current iterate's own clean decode using those averaged local derivatives."""
+        x_in = nn.Parameter(x_t.detach(), requires_grad=True)
+        generator_to_classifier = kwargs.get("generator_to_classifier", None)
+
+        smooth_classifier = replace_nonlinear_layers(classifier).to(self.device).eval()
+
+        set_smoothdiff_layer_mode(
+            smooth_classifier, collect_stats=True, smooth_backward=False
+        )
+        with torch.no_grad():
+            for _ in range(n_samples):
+                noise = _correlated_latent_noise(x_in, noise_blur_sigma)
+                noisy_latent = x_in.detach() + noise_std * noise
+                sampled = self.latent_decoder(noisy_latent)
+                sampled_to_cls = (
+                    generator_to_classifier(sampled)
+                    if generator_to_classifier
+                    else sampled
+                )
+                sampled_to_cls = transforms.Resize(predictor_img_size)(sampled_to_cls)
+                smooth_classifier(sampled_to_cls)
+
+        set_smoothdiff_layer_mode(
+            smooth_classifier, collect_stats=False, smooth_backward=True
+        )
+
+        x_img = self.latent_decoder(x_in)
+        x_img_in = x_img.detach().requires_grad_(True)
+        x_img_to_cls = (
+            generator_to_classifier(x_img_in) if generator_to_classifier else x_img_in
+        )
+        x_img_to_cls = transforms.Resize(predictor_img_size)(x_img_to_cls)
+
+        y_pred = smooth_classifier(x_img_to_cls)
+        if not use_logits:
+            y_pred = F.log_softmax(y_pred, dim=1)
+        y_pred_target = -y_pred[range(len(y)), y] * s
+        attribute = torch.autograd.grad(y_pred_target.sum(), x_img_in)[0]
+
+        grads = torch.autograd.grad(x_img, x_in, grad_outputs=attribute)[0]
+
+        del smooth_classifier
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        if threshold:
+            max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
+            grads[grads.abs() < threshold * max_values] = 0.0
+
+        return grads, attribute
+
+    def mixup_latent_smoothing(
+        self,
+        x_t,
+        y,
+        source_class,
+        s,
+        classifier,
+        n_samples=20,
+        mixup_alpha=1.0,
+        anchor_latents=None,
+        exact_latent_grad=False,
+        resize=False,
+        threshold=None,
+        predictor_img_size=None,
+        use_logits=True,
+        **kwargs,
+    ):
+        """Mixup-style *function* smoothing at inference time -- the training-free analog of the MixUp term inside distill_predictor's recipe (see docs/closing_the_distillation_gap.md section 2)."""
+        if anchor_latents is None or len(anchor_latents) == 0:
+            raise ValueError(
+                "mixup_latent_smoothing requires a non-empty anchor_latents "
+                "tensor (pre-encoded real images to blend toward)."
+            )
+
+        x_in = nn.Parameter(x_t.detach(), requires_grad=True)
+        generator_to_classifier = kwargs.get("generator_to_classifier", None)
+
+        classifier.eval()
+
+        anchor_latents = anchor_latents.to(device=x_in.device, dtype=x_in.dtype)
+        n_anchors = anchor_latents.shape[0]
+        beta = torch.distributions.Beta(
+            torch.tensor(float(mixup_alpha)), torch.tensor(float(mixup_alpha))
+        )
+
+        grads_list = []
+        pixel_grads_list = []
+        for _ in range(n_samples):
+            lam = float(beta.sample().item())
+            anchor_idx = int(torch.randint(0, n_anchors, (1,)).item())
+            z_anchor = anchor_latents[anchor_idx : anchor_idx + 1]
+
+            if exact_latent_grad:
+                z_mixed = lam * x_in + (1.0 - lam) * z_anchor
+                sampled = self.latent_decoder(z_mixed)
+            else:
+                with torch.no_grad():
+                    z_mixed = lam * x_in.detach() + (1.0 - lam) * z_anchor
+                    sampled = self.latent_decoder(z_mixed)
+                sampled = sampled.detach().requires_grad_(True)
+
+            sampled_to_cls = (
+                generator_to_classifier(sampled) if generator_to_classifier else sampled
+            )
+            sampled_to_cls = transforms.Resize(predictor_img_size)(sampled_to_cls)
+
+            y_pred = classifier(sampled_to_cls)
+            if not use_logits:
+                y_pred = F.log_softmax(y_pred, dim=1)
+            y_pred_target = -y_pred[range(len(y)), y] * s
+
+            if exact_latent_grad:
+                latent_grad, sample_grad = torch.autograd.grad(
+                    y_pred_target.sum(), [x_in, sampled], retain_graph=False
+                )
+                grads_list.append(latent_grad)
+                pixel_grads_list.append(sample_grad)
+            else:
+                sample_grad = torch.autograd.grad(
+                    y_pred_target.sum(), sampled, retain_graph=False
+                )[0]
+                pixel_grads_list.append(lam * sample_grad)
+
+        attribute = torch.stack(pixel_grads_list).mean(dim=0)
+
+        if exact_latent_grad:
+            grads = torch.stack(grads_list).mean(dim=0)
+        else:
+            x_img = self.latent_decoder(x_in)
+            grads = torch.autograd.grad(x_img, x_in, grad_outputs=attribute)[0]
+
+        if threshold:
+            max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
+            grads[grads.abs() < threshold * max_values] = 0.0
+
+        return grads, attribute
+
+    def manifold_aware_smoothdiff(
+        self,
+        x_t,
+        y,
+        source_class,
+        s,
+        classifier,
+        n_samples=20,
+        strength=0.3,
+        guidance_scale=None,
+        num_inference_steps=None,
+        resize=False,
+        threshold=None,
+        predictor_img_size=None,
+        use_logits=True,
+        **kwargs,
+    ):
+        """SmoothDiff-style averaging (local derivatives, one final backward pass) applied to manifold_aware_smoothing's diffusion-resampled neighbors, instead of manifold_aware_smoothing's own SmoothGrad-style final-gradient averaging."""
+        x_in = nn.Parameter(x_t.detach(), requires_grad=True)
+        generator_to_classifier = kwargs.get("generator_to_classifier", None)
+        num_inference_steps = num_inference_steps or self.steps_number
+        guidance_scale = (
+            guidance_scale if guidance_scale is not None else self.guidance_scale
+        )
+
+        smooth_classifier = replace_nonlinear_layers(classifier).to(self.device).eval()
+
+        set_smoothdiff_layer_mode(
+            smooth_classifier, collect_stats=True, smooth_backward=False
+        )
+        with torch.no_grad():
+            x_img_for_sampling = self.latent_decoder(x_in.detach())
+            for _ in range(n_samples):
+                sampled_latent = self.encode(
+                    x_img_for_sampling.detach(),
+                    t=strength,
+                    num_steps=num_inference_steps,
+                )
+                sampled = self.decode(
+                    z=sampled_latent,
+                    t=strength,
+                    num_steps=num_inference_steps,
+                    guidance_scale=guidance_scale,
+                )
+                sampled_to_cls = (
+                    generator_to_classifier(sampled)
+                    if generator_to_classifier
+                    else sampled
+                )
+                sampled_to_cls = transforms.Resize(predictor_img_size)(sampled_to_cls)
+                smooth_classifier(sampled_to_cls)
+
+        set_smoothdiff_layer_mode(
+            smooth_classifier, collect_stats=False, smooth_backward=True
+        )
+
+        x_img = self.latent_decoder(x_in)
+        x_img_in = x_img.detach().requires_grad_(True)
+        x_img_to_cls = (
+            generator_to_classifier(x_img_in) if generator_to_classifier else x_img_in
+        )
+        x_img_to_cls = transforms.Resize(predictor_img_size)(x_img_to_cls)
+
+        y_pred = smooth_classifier(x_img_to_cls)
+        if not use_logits:
+            y_pred = F.log_softmax(y_pred, dim=1)
+        y_pred_target = -y_pred[range(len(y)), y] * s
+        attribute = torch.autograd.grad(y_pred_target.sum(), x_img_in)[0]
+
+        grads = torch.autograd.grad(x_img, x_in, grad_outputs=attribute)[0]
+
+        del smooth_classifier
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
         if threshold:
             max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
@@ -2707,41 +3221,6 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         scale_grads: bool = False,
         boolmask_in=None,
     ):
-        """Guided-diffusion draft with a binary (``y * logit``) guidance loss.
-
-        Encodes ``img``, noises it to time ``t`` and steps through the sigma
-        schedule while computing classifier and distance gradients w.r.t. ``z_t``.
-        The gradients are accumulated but never applied, and the Euler update is
-        performed once after the loop with the last step index. The method
-        also references an undefined ``to_pil`` and is not reachable from
-        ``edit``; it is kept as an experimental stub.
-
-        Parameters
-        ----------
-        img : torch.Tensor
-            Input image ``(1, 3, H, W)``.
-        inpaint, dilation : float
-            Unused.
-        t : float
-            Edit strength.
-        guided_iterations : int
-            Unused.
-        class_grad_kwargs : dict
-            Must contain ``classifier``, ``y``, ``use_logits`` and ``s``.
-        dist_grad_kargs : dict
-            Must contain ``l1_loss``, ``l2_loss`` and ``l_perc``.
-        explainer_config : ExplainerConfig
-            Unused.
-        scale_grads : bool, optional
-            Unused.
-        boolmask_in : torch.Tensor, optional
-            Mask that is interpolated to latent size (unused afterwards).
-
-        Returns
-        -------
-        tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]
-            Final noisy latent and the per-step ``x_t`` / ``z_t`` histories.
-        """
 
         class_grad_fn = (
             clean_class_cond_fn if "Multiclass" else clean_multiclass_cond_fn
@@ -2753,7 +3232,6 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         num_inference_steps = self.steps_number
         do_classifier_free_guidance = self.classifier_free_guidance
         self_optimized_masking = self.self_optamized_masking
-        # Prepare timesteps.
         sigmas = self.prepare_time_steps(
             num_inference_steps=num_inference_steps, end_time=t * 1000, shift=self.shift
         ).to(self.device)
@@ -2771,8 +3249,8 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         # )
         z_t = t * noise + (1 - t) * x_t
         self.latent_decoder(z_t, img=True).save(f"{_DEBUG_DIR}/noised_image.png")
-        _log.info("%s %s", "time: ", t)
-        _log.info("%s %s", "shift", self.shift)
+        print("time: ", t)
+        print("shift", self.shift)
         x_t_steps = []
         z_t_steps = []
         if do_classifier_free_guidance:
@@ -3118,6 +3596,91 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
 
         _log.info("%s", f"Visualization saved for step {step_idx}")
 
+    def _class_gradient(self, xt_in, class_grad_kwargs):
+        """Dispatch the configured gradient_smoothing method."""
+        grads = 0
+        pixel_grads = None
+        relevance = None
+        gs = self.gradient_smoothing
+        common = dict(
+            x_t=xt_in, resize=False, threshold=self.grad_threshold, **class_grad_kwargs
+        )
+
+        if gs in ("distilled", "vanilla"):
+            class_grad, pixel_grads = self.clean_multiclass_cond_fn(**common)
+            grads += class_grad
+        elif gs == "lrp":
+            grad, relevance = self.LRP(**common)
+            grads += grad
+        elif gs == "smoothdiff":
+            g, pixel_grads = self.smooth_diff_grad(
+                **common, **self.smoothdiff_parameters
+            )
+            grads += g
+        elif gs == "smoothgrad":
+            g, pixel_grads = self.smooth_grad_captum(
+                **common, **self.smoothdiff_parameters
+            )
+            grads += g
+        elif gs == "manifold_aware":
+            g, pixel_grads = self.manifold_aware_smoothing(
+                **common, **self.manifold_smoothing_parameters
+            )
+            grads += g
+        elif gs == "cone_denoised":
+            g, pixel_grads = self.cone_denoised_smoothing(
+                **common, **self.manifold_smoothing_parameters
+            )
+            grads += g
+        elif gs == "manifold_aware_smoothdiff":
+            g, pixel_grads = self.manifold_aware_smoothdiff(
+                **common, **self.manifold_smoothing_parameters
+            )
+            grads += g
+        elif gs == "manifold_latent_noise":
+            g, pixel_grads = self.manifold_latent_noise_smoothing(
+                **common, **self.manifold_latent_noise_parameters
+            )
+            grads += g
+        elif gs == "manifold_latent_noise_smoothdiff":
+            g, pixel_grads = self.manifold_latent_noise_smoothdiff(
+                **common, **self.manifold_latent_noise_parameters
+            )
+            grads += g
+        elif gs == "mixup_latent":
+            g, pixel_grads = self.mixup_latent_smoothing(
+                **common, **self.mixup_latent_parameters
+            )
+            grads += g
+        elif gs == "integrated_gradient":
+            g, pixel_grads = self.integrated_gradient(
+                **common, **self.parameters_integrated_grad
+            )
+            grads += g
+        elif gs == "path_integrated_gradient":
+            g, pixel_grads = self.path_integrated_gradient(
+                **common, **self.path_integrated_grad_parameters
+            )
+            grads += g
+        elif gs == "smooth_integrated_gradient":
+            g, pixel_grads = self.smooth_diff_ig(
+                **common,
+                **self.parameters_integrated_grad,
+                **self.smoothdiff_parameters,
+            )
+            grads += g
+        elif gs == "smoothgrad_integrated_gradient":
+            g, pixel_grads = self.smooth_grad_ig(
+                **common,
+                **self.parameters_integrated_grad,
+                **self.smoothdiff_parameters,
+            )
+            grads += g
+        elif gs == "deep_lift":
+            g, pixel_grads = self.deeplift(**common, **self.parameters_integrated_grad)
+            grads += g
+        return grads, pixel_grads, relevance
+
     def FastDiME(
         self,
         img,
@@ -3210,6 +3773,10 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         ).to(self.device)
         height, width = self.config.data.input_size[1:]
         vae_scale_factor = self.pipe.vae_scale_factor
+        if self.fixed_attempt_seed:
+            content = int(torch.round(img.detach().double().sum() * 1e4).item())
+            base = int(self.config.seed or 0)
+            torch.manual_seed((base * 1000003 + content) % (2**31 - 1))
         with torch.no_grad():
             latents = self.latent_encoder(img.to(self.device))
         # Initialize x_t as the current latent (will be updated iteratively)
@@ -3220,17 +3787,37 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         momentum = (
             explainer_config.momentum if hasattr(explainer_config, "momentum") else 0.9
         )
-        torch.manual_seed(random.randint(1, 100))
         noise = torch.randn_like(x_t, device=self.device)
         z_t = t * noise + (1 - t) * x_t
         x_t_steps = []
         z_t_steps = []
+        self.last_pixel_grads = []
         # encoding prompts
         # vislulize the gradients
         if visualize_gradients and base_path is not None:
             x_orginal = img.clone().detach().cpu()
             gradients_path = os.path.join(base_path, f"{mode}_fastdime")
             Path(gradients_path).mkdir(parents=True, exist_ok=True)
+
+        mask_coverage_csv = None
+        if base_path is not None:
+            Path(base_path).mkdir(parents=True, exist_ok=True)
+            mask_coverage_csv = os.path.join(base_path, f"{mode}_mask_coverage.csv")
+
+        self._mask_signal_state = None
+        self._x0_path = x_t_steps
+        known_signals = (
+            "difference",
+            "gradient",
+            "relevance",
+            "smoothdiff",
+            "integrated_gradient",
+        )
+        if self.mask_signal not in known_signals:
+            raise ValueError(
+                f"unknown mask_signal='{self.mask_signal}'; expected one of "
+                f"{', '.join(known_signals)}"
+            )
 
         prompt = [self.prompt] * img.shape[0]
         prompt = [""] * img.shape[0]
@@ -3253,6 +3840,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         best_z = z_t.clone()
         best_mask = torch.ones_like(img)
         lr = class_grad_kwargs["lr"]
+        lr_weights = self.guidance_step_weights(sigmas, num_inference_steps)
         # Main iterative denoising loop in latent space
         # z_t = nn.Parameter(z_t.clone().detach(), requires_grad=True)
         # optimizer = torch.optim.SGD([z_t], lr=lr, momentum=momentum)
@@ -3289,118 +3877,40 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                     x_t = x_t.chunk(2)[0]
                     z_t = z_t.chunk(2)[0]
             # Compute guidance gradients:
-            grads = 0
-            pixel_grads = None
-            relevance = None
-
-            xt_in = torch.clone(x_t.detach())
-            if latents.shape != xt_in.shape:
-                xt_in = xt_in.chunk(2)[0]
-
-            if (
-                self.gradient_smoothing == "distilled"
-                or self.gradient_smoothing == "vanilla"
-            ):
-                class_grad, pixel_grads = self.clean_multiclass_cond_fn(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
+            guiding = i < guided_iterations
+            if guiding:
+                xt_in = torch.clone(x_t.detach())
+                if latents.shape != xt_in.shape:
+                    xt_in = xt_in.chunk(2)[0]
+                grads, pixel_grads, relevance = self._class_gradient(
+                    xt_in, class_grad_kwargs
                 )
-                # class_grad = class_grad / (t + 5.0e-3 if scale_grads else 1)
-                grads += class_grad
-            if self.gradient_smoothing == "lrp":
-                grad, relevance = self.LRP(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                )
-                grads += grad
-            if self.gradient_smoothing == "smoothdiff":
-                smooth_grad, pixel_grads = self.smooth_diff_grad(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                    **self.smoothdiff_parameters,
-                )
-                grads += smooth_grad
-
-            if self.gradient_smoothing == "smoothgrad":
-                smooth_grad, pixel_grads = self.smooth_grad_captum(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                    **self.smoothdiff_parameters,
-                )
-                grads += smooth_grad
-            if self.gradient_smoothing == "manifold_aware":
-                manifold_grad, pixel_grads = self.manifold_aware_smoothing(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                    **self.manifold_smoothing_parameters,
-                )
-                grads += manifold_grad
-            if self.gradient_smoothing == "integrated_gradient":
-                ig_grad, pixel_grads = self.integrated_gradient(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                    **self.parameters_integrated_grad,
-                )
-                grads += ig_grad
-            if self.gradient_smoothing == "smooth_integrated_gradient":
-                ig_grad, pixel_grads = self.smooth_diff_ig(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                    **self.parameters_integrated_grad,
-                    **self.smoothdiff_parameters,
+                class_grads = grads.detach().clone()
+                self.last_pixel_grads.append(
+                    pixel_grads.detach().cpu().clone()
+                    if pixel_grads is not None
+                    else None
                 )
 
-                grads += ig_grad
-
-            if self.gradient_smoothing == "smoothgrad_integrated_gradient":
-                ig_grad, pixel_grads = self.smooth_grad_ig(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                    **self.parameters_integrated_grad,
-                    **self.smoothdiff_parameters,
+                x_t_in = torch.clone(x_t.detach())
+                z_t_in = torch.clone(z_t.detach())
+                if latents.shape != x_t_in.shape:
+                    x_t_in = x_t_in.chunk(2)[0]
+                    z_t_in = z_t_in.chunk(2)[0]
+                dist_grad = self.dist_cond_fn(
+                    x_tau=latents,
+                    z_t=z_t_in,
+                    x_t=x_t_in,
+                    alpha_t=(1 - t + 5.0e-3),
+                    scale_grads=False,
+                    **dist_grad_kargs,
                 )
-
-                grads += ig_grad
-            if self.gradient_smoothing == "deep_lift":
-                deep_lift, pixel_grads = self.deeplift(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
-                    **class_grad_kwargs,
-                    **self.parameters_integrated_grad,
-                )
-                grads += deep_lift
-
-            x_t_in = torch.clone(x_t.detach())
-            z_t_in = torch.clone(z_t.detach())
-            if latents.shape != x_t_in.shape:
-                x_t_in = x_t_in.chunk(2)[0]
-                z_t_in = z_t_in.chunk(2)[0]
-            dist_grad = self.dist_cond_fn(
-                x_tau=latents,
-                z_t=z_t_in,
-                x_t=x_t_in,
-                alpha_t=(1 - t + 5.0e-3),
-                scale_grads=False,
-                **dist_grad_kargs,
-            )
-            grads = grads + dist_grad
+                grads = grads + dist_grad
+            else:
+                grads = torch.zeros_like(z_t)
+                class_grads = None
+                pixel_grads = relevance = None
+                self.last_pixel_grads.append(None)
 
             dt = sigmas[i + 1] - sigmas[i]
             z_t = z_t + dt * noise_pred
@@ -3421,45 +3931,119 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                 )
 
             # lr = class_grad_kwargs["lr"]
+            lr_i = lr * float(lr_weights[i])
             if self.use_momentum:
                 velocity_prev = velocity.clone()
-                velocity = momentum * velocity_prev - lr * grads
+                velocity = momentum * velocity_prev - lr_i * grads
                 z_t = z_t + velocity
             else:
-                z_t = z_t - lr * grads
+                z_t = z_t - lr_i * grads
             # optimizer.zero_grad()
             # z_t.grad = grads
             # optimizer.step()
 
             torch.cuda.empty_cache()
+            mask_signal_grads, mask_signal_pixels = class_grads, pixel_grads
+            if self.mask_signal == "relevance" and guiding:
+                relevance_latent, relevance_pixels = self.LRP(
+                    x_t=xt_in,
+                    resize=False,
+                    threshold=None,
+                    match_gradient_norm=False,
+                    **class_grad_kwargs,
+                )
+                mask_signal_grads = relevance_latent.detach()
+                mask_signal_pixels = relevance_pixels.detach()
+            elif self.mask_signal == "integrated_gradient" and guiding:
+                ig_latent, ig_pixels = self.integrated_gradient(
+                    x_t=xt_in,
+                    resize=False,
+                    threshold=None,
+                    **self.parameters_integrated_grad,
+                    **class_grad_kwargs,
+                )
+                mask_signal_grads = ig_latent.detach()
+                mask_signal_pixels = ig_pixels.detach()
+            elif self.mask_signal == "smoothdiff" and guiding:
+                smooth_latent, smooth_pixels = self.smooth_diff_grad(
+                    x_t=xt_in,
+                    resize=False,
+                    threshold=None,
+                    **self.smoothdiff_parameters,
+                    **class_grad_kwargs,
+                )
+                mask_signal_grads = smooth_latent.detach()
+                mask_signal_pixels = smooth_pixels.detach()
+
             # Apply FASTDiME self-optimized masking if enabled:
             with torch.no_grad():
-                x_0_denoised = self.latent_decoder(x_t.detach())
-                if self.use_gussian_blur_masking:
-                    mask_t, dil_mask = generate_smooth_mask(
-                        img.to(self.device),
-                        x_0_denoised,
+                mask_latent_direct = None
+
+                if self.mask_space == "latent":
+                    mask_latent_direct = self._latent_mask(
+                        x_t.detach(),
+                        latents,
+                        explainer_config.inpaint,
+                        vae_scale_factor,
+                        grad_signal=mask_signal_grads,
+                    )
+                    boolmask = torch.nn.functional.interpolate(
+                        mask_latent_direct, size=img.shape[2:], mode="nearest"
+                    )
+                elif (
+                    self.mask_signal in ("gradient", "relevance")
+                    and mask_signal_pixels is not None
+                ):
+                    boolmask = self._pixel_signal_mask(
+                        mask_signal_pixels,
                         explainer_config.dilation,
+                        explainer_config.inpaint,
                     )
                 else:
-                    mask_t, dil_mask = self.generate_mask(
-                        img.to(self.device),
-                        x_0_denoised,
-                        explainer_config.dilation,
+                    x_0_denoised = self.latent_decoder(x_t.detach())
+                    if self.use_gussian_blur_masking:
+                        mask_t, dil_mask = generate_smooth_mask(
+                            img.to(self.device),
+                            x_0_denoised,
+                            explainer_config.dilation,
+                            sigma=self.mask_gaussian_sigma,
+                        )
+                    else:
+                        mask_t, dil_mask = self.generate_mask(
+                            img.to(self.device),
+                            x_0_denoised,
+                            explainer_config.dilation,
+                        )
+
+                    boolmask = self._threshold_mask(
+                        dil_mask, explainer_config.inpaint, normalize=False
                     )
 
-                boolmask = (dil_mask < explainer_config.inpaint).float()
                 boolmask_latent = None
                 if boolmask_in is not None:
                     if boolmask.shape != boolmask_in.shape:
                         boolmask_in = transforms.Resize(boolmask.shape[2:])(boolmask_in)
+                    if not self.phase1_in_exclusion:
+                        boolmask = torch.zeros_like(boolmask)
+                        if mask_latent_direct is not None:
+                            mask_latent_direct = torch.zeros_like(mask_latent_direct)
                     added_term = torch.ones_like(boolmask) - boolmask_in[:, 0:1].to(
                         boolmask
                     )
                     new_candidate = boolmask + added_term
                     boolmask = torch.minimum(torch.ones_like(boolmask), new_candidate)
+                    if mask_latent_direct is not None:
+                        given = downsample_mask(
+                            boolmask_in[:, 0:1].to(mask_latent_direct),
+                            mask_latent_direct.shape[2:],
+                            self.mask_downsample,
+                        )
+                        mask_latent_direct = torch.minimum(
+                            torch.ones_like(mask_latent_direct),
+                            mask_latent_direct + (1.0 - given),
+                        )
 
-            if visualize_gradients and base_path is not None:
+            if visualize_gradients and base_path is not None and guiding:
                 self._visualize_gradient(
                     x_original=x_orginal,
                     z_t=z_t.clone().detach().cpu(),
@@ -3489,9 +4073,16 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
 
                 height, width = img.shape[2:]
                 # boolmask = boolmask_in
-                boolmask_latent = torch.nn.functional.interpolate(
-                    boolmask,
-                    size=(height // vae_scale_factor, width // vae_scale_factor),
+                if mask_latent_direct is not None:
+                    boolmask_latent = mask_latent_direct
+                else:
+                    boolmask_latent = downsample_mask(
+                        boolmask,
+                        (height // vae_scale_factor, width // vae_scale_factor),
+                        self.mask_downsample,
+                    )
+                self._log_mask_coverage(
+                    i, "fixed", boolmask, boolmask_latent, mask_coverage_csv
                 )
                 # masking denoised and sampled images (Eq. 7 & 8)
                 with torch.no_grad():
@@ -3501,15 +4092,61 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                     )
                     z_t = z_t * (1 - boolmask_latent) + boolmask_latent * noise
 
-            if self_optimized_masking and i > self.warmup_steps and boolmask_in is None:
+            if (
+                getattr(self, "masking_mode", "fastdime") == "maskdime"
+                and i > self.warmup_steps
+                and boolmask_in is None
+                and pixel_grads is not None
+            ):
+                with torch.no_grad():
+                    gm = pixel_grads.abs().sum(dim=1, keepdim=True)
+                    cs = getattr(self, "mask_clip_sigma", 3.0)
+                    gm = gm.clamp(max=gm.mean() + cs * gm.std())
+                    b, _, gh, gw = gm.shape
+                    k = max(1, int(getattr(self, "mask_topk_ratio", 0.05) * gh * gw))
+                    flat = gm.view(b, -1)
+                    kth = flat.topk(k, dim=1).values[:, -1].view(b, 1, 1, 1)
+                    m = (gm >= kth).float()
+                    kern = int(getattr(self, "mask_blur_kernel", 5))
+                    m = torchvision.transforms.functional.gaussian_blur(
+                        m,
+                        kernel_size=kern,
+                        sigma=float(getattr(self, "mask_blur_sigma", 3.0)),
+                    )
+                    m = (m > 0).float()
+                    m_lat = downsample_mask(
+                        m,
+                        (height // vae_scale_factor, width // vae_scale_factor),
+                        self.mask_downsample,
+                    )
+                    self._log_mask_coverage(
+                        i, "maskdime", 1 - m, 1 - m_lat, mask_coverage_csv
+                    )
+                    x_t = x_t * m_lat + (1 - m_lat) * latents
+                    noise = (
+                        torch.randn_like(z_t) * sigmas[i] + (1 - sigmas[i]) * latents
+                    )
+                    z_t = z_t * m_lat + (1 - m_lat) * noise
+                boolmask_latent = None
+
+            elif (
+                self_optimized_masking and i > self.warmup_steps and boolmask_in is None
+            ):
                 # print("self optimized mask")
                 # extract time-depedent mask (Eq. 6)
 
-                height, width = x_0_denoised.shape[2:]
+                height, width = img.shape[2:]
 
-                boolmask_latent = torch.nn.functional.interpolate(
-                    boolmask,
-                    size=(height // vae_scale_factor, width // vae_scale_factor),
+                if mask_latent_direct is not None:
+                    boolmask_latent = mask_latent_direct
+                else:
+                    boolmask_latent = downsample_mask(
+                        boolmask,
+                        (height // vae_scale_factor, width // vae_scale_factor),
+                        self.mask_downsample,
+                    )
+                self._log_mask_coverage(
+                    i, "self_optimized", boolmask, boolmask_latent, mask_coverage_csv
                 )
 
                 # masking denoised and sampled images (Eq. 7 & 8)
@@ -3539,47 +4176,8 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         explainer_config,
         scale_grads: bool = False,
         boolmask_in=None,
+        guidance_start_t: float = 1.0,
     ):
-        """FastDiME variant on top of the edit-friendly DDPM inversion.
-
-        Instead of noising the latent with fresh Gaussian noise, ``encode_image``
-        supplies the starting latent ``x_T`` and the per-step noise maps that are
-        added back after every Euler step, so the unguided trajectory reproduces
-        the input. Guidance, gradient clipping, self-optimised and fixed masking
-        follow ``FastDiME`` (without warm-up, momentum or gradient smoothing).
-
-        Parameters
-        ----------
-        img : torch.Tensor
-            Input image ``(1, 3, H, W)`` in ``[0, 1]``.
-        inpaint, dilation : float
-            Unused; values from ``explainer_config`` are used.
-        t : float
-            Edit strength.
-        guided_iterations : int
-            Unused.
-        class_grad_kwargs : dict
-            Arguments of ``clean_multiclass_cond_fn`` plus ``lr``.
-        dist_grad_kargs : dict
-            Arguments of ``dist_cond_fn``.
-        explainer_config : ExplainerConfig
-            Provides ``gradient_clipping``, ``dilation`` and ``inpaint``.
-        scale_grads : bool, optional
-            Divide the classifier gradient by ``t + 5e-3``.
-        boolmask_in : torch.Tensor, optional
-            Fixed binary mask applied after every step.
-
-        Returns
-        -------
-        tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]
-            Final decoded image and the ``x_t`` / ``z_t`` histories.
-
-        Notes
-        -----
-        ``clean_multiclass_cond_fn`` returns a tuple, which this method divides by
-        a scalar; the classifier-gradient step therefore fails at runtime as
-        written. Debug images are written to ``_DEBUG_DIR``.
-        """
         boolmask = None
         to_pil = ToPILImage()
 
@@ -3662,26 +4260,30 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                     )
 
             # Compute guidance gradients:
-            grads = 0
-            if class_grad_fn is not None:
+            grads = torch.zeros_like(x_t)
+            if class_grad_fn is not None and sigmas[i] <= guidance_start_t:
                 xt_in = torch.clone(x_t.detach())
                 # visualzing the original image gradient
-                class_grad = class_grad_fn(
-                    x_t=xt_in,
-                    resize=False,
-                    threshold=self.grad_threshold,
+                """if i == 0:
+
+                grads = class_grad_fn(
+                    x_t=img.to("cuda").requires_grad_(True),
+                    pixel_space=True,
                     **class_grad_kwargs,
-                ) / (t + 5.0e-3 if scale_grads else 1)
+                )
+                ref = torch.zeros_like(grads[0])
+                grad_img = high_contrast_heatmap(ref, -grads)
+                to_pil(grad_img[0][0]).save(
+                    f"{_DEBUG_DIR}/grads_class_org_img.png"
+                )"""
+                class_grad, pixel_grads, relevance = self._class_gradient(
+                    xt_in, class_grad_kwargs
+                )
+                class_grad = class_grad / (t + 5.0e-3 if scale_grads else 1)
                 grads += class_grad
                 # visualize the gradient
                 with torch.no_grad():
                     _log.info("%s %s", "grads norm", grads.norm(p=float("inf")))
-
-                    ref = torch.zeros_like(grads[0]).to("cpu")
-                    grad_img = high_contrast_heatmap(ref, -grads.to("cpu"))
-                    # self.latent_decoder(grad_img[0].to("cuda"), img=True).save(
-                    #     f"{_DEBUG_DIR}/grads_class{i}.png"
-                    # )
 
                 if dist_fn is not None:
                     x_t_in = torch.clone(x_t.detach())
@@ -3718,6 +4320,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             x_t = z_t - (sigmas[i]) * noise_pred  # + sigma_z
 
             z_t = z_t + sigma_z
+            z_t_unguided = z_t.detach().clone()
             # visualizing the results
             # self.latent_decoder(z_t, img=True).save(
             #     f"{_DEBUG_DIR}/z_t{i}.png"
@@ -3744,9 +4347,14 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                 # extract time-depedent mask (Eq. 6)
                 with torch.no_grad():
                     x_0_denoised = self.latent_decoder(x_t.detach())
-                mask_t, dil_mask = self.generate_mask(
-                    img.to(self.device), x_0_denoised, explainer_config.dilation
-                )
+                if self.use_gussian_blur_masking:
+                    mask_t, dil_mask = generate_smooth_mask(
+                        img.to(self.device), x_0_denoised, explainer_config.dilation
+                    )
+                else:
+                    mask_t, dil_mask = self.generate_mask(
+                        img.to(self.device), x_0_denoised, explainer_config.dilation
+                    )
                 boolmask = (dil_mask < explainer_config.inpaint).float()
                 height, width = x_0_denoised.shape[2:]
 
@@ -3757,8 +4365,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
 
                 # masking denoised and sampled images (Eq. 7 & 8)
                 x_t = x_t * (1 - boolmask_latent) + boolmask_latent * latents
-                noise = torch.randn_like(z_t) * sigmas[i] + (1 - sigmas[i]) * latents
-                z_t = z_t * (1 - boolmask_latent) + boolmask_latent * noise
+                z_t = z_t * (1 - boolmask_latent) + boolmask_latent * z_t_unguided
 
             # apply masking with fixed mask when available with our 2-step approaches
             if boolmask_in is not None:
@@ -3772,8 +4379,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                 )
                 # masking denoised and sampled images (Eq. 7 & 8)
                 x_t = x_t * (1 - boolmask_latent) + boolmask_latent * latents
-                noise = torch.randn_like(z_t) * sigmas[i] + (1 - sigmas[i]) * latents
-                z_t = z_t * (1 - boolmask_latent) + boolmask_latent * noise
+                z_t = z_t * (1 - boolmask_latent) + boolmask_latent * z_t_unguided
 
                 # allowing to set a threshold to stop after reaching oin target confidence
                 """with torch.no_grad():
@@ -3797,6 +4403,149 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             final_image = self.latent_decoder(z_t)
 
         return final_image, x_t_steps, z_t_steps
+
+    def _log_mask_coverage(
+        self, step_idx, kind, reverted_mask, reverted_latent, csv_path=None
+    ):
+        """One line per masked step: how much of the edit the mask reverts."""
+        reverted = float(reverted_mask.mean())
+        reverted_latent_fraction = float(reverted_latent.mean())
+        print(
+            f"mask coverage step {step_idx} [{kind}]: "
+            f"reverted {reverted:.3f} of pixels, "
+            f"{reverted_latent_fraction:.3f} of latent"
+        )
+
+        if csv_path is None:
+            return
+        write_header = not os.path.exists(csv_path)
+        with open(csv_path, "a") as csv_file:
+            if write_header:
+                csv_file.write(
+                    "sample,step,kind,mask_space,reverted_pixels,reverted_latent\n"
+                )
+            csv_file.write(
+                f"{self._sample_id},{step_idx},{kind},{self.mask_space},"
+                f"{reverted:.6f},{reverted_latent_fraction:.6f}\n"
+            )
+
+    def guidance_step_weights(self, sigmas, num_inference_steps):
+        """Per-step multipliers for the guidance step size."""
+        weights = sigmas[:num_inference_steps].detach().float()
+        if self.lr_sigma_form == "ratio":
+            weights = weights / (1.0 - weights).clamp(min=1e-3)
+        weights = weights.clamp(min=0.0) ** float(self.lr_sigma_power)
+        if self.lr_schedule_renormalize:
+            mean = weights.mean()
+            if float(mean) > 0.0:
+                weights = weights / mean
+        return weights
+
+    def _threshold_mask(self, difference, inpaint, normalize):
+        """Turn a difference map into the reverted mask (1 = revert)."""
+        batch = difference.shape[0]
+        flat = difference.view(batch, -1)
+        cells = flat.shape[1]
+
+        if self.mask_threshold_mode == "quantile":
+            k = min(cells, max(1, int(round((1.0 - inpaint) * cells))))
+            kth = flat.topk(k, dim=1).values[:, -1]
+            return (difference < kth.view(-1, 1, 1, 1)).float()
+
+        if self.mask_threshold_mode == "mass":
+            share = max(0.0, min(1.0, 1.0 - inpaint))
+            ordered, _ = flat.sort(dim=1, descending=True)
+            total = ordered.sum(dim=1, keepdim=True)
+            cumulative = ordered.cumsum(dim=1) / (total + 1e-12)
+            k = (cumulative < share).sum(dim=1) + 1
+            k = k.clamp(min=1, max=cells)
+            kth = ordered.gather(1, (k - 1).view(-1, 1)).view(-1, 1, 1, 1)
+            return (difference < kth).float()
+
+        if self.mask_threshold_mode == "zscore":
+            median = flat.median(dim=1, keepdim=True).values
+            mad = (flat - median).abs().median(dim=1, keepdim=True).values
+            cut = (median + inpaint * mad).view(-1, 1, 1, 1)
+            return (difference < cut).float()
+
+        if normalize:
+            peak = flat.amax(dim=1).view(-1, 1, 1, 1)
+            difference = difference / (peak + 1e-8)
+        return (difference < inpaint).float()
+
+    def _clamp_mask_coverage(self, mask, difference, inpaint):
+        """Rebuild the mask at the nearest bound when coverage leaves the range."""
+        low, high = float(self.mask_revert_bounds[0]), float(self.mask_revert_bounds[1])
+        if low <= 0.0 and high >= 1.0:
+            return mask
+
+        reverted = float(mask.mean())
+        target = None
+        if reverted < low:
+            target = low
+        elif reverted > high:
+            target = high
+        if target is None:
+            return mask
+
+        previous_mode = self.mask_threshold_mode
+        self.mask_threshold_mode = "quantile"
+        try:
+            return self._threshold_mask(difference, target, normalize=False)
+        finally:
+            self.mask_threshold_mode = previous_mode
+
+    def _latent_mask(self, x_t, latents, inpaint, vae_scale_factor, grad_signal=None):
+        """Reverted mask built on the latent grid, without decoding."""
+        signal = None
+        if self.mask_signal in ("gradient", "relevance") and grad_signal is not None:
+            if float(grad_signal.abs().amax()) > 0.0:
+                signal = grad_signal.abs()
+        if signal is None:
+            signal = (x_t - latents).abs()
+            if self.mask_channel_norm:
+                scale = signal.new_tensor(0.0) + latents.std(dim=(2, 3), keepdim=True)
+                signal = signal / (scale + 1e-8)
+        elif self.mask_channel_norm:
+            signal = signal / (signal.std(dim=(2, 3), keepdim=True) + 1e-8)
+        signal = signal.sum(dim=1, keepdim=True)
+
+        sigma = float(self.mask_gaussian_sigma) / float(vae_scale_factor)
+        if sigma >= 0.3:
+            kernel = int(2 * round(3 * sigma) + 1)
+            signal = torchvision.transforms.functional.gaussian_blur(
+                signal, kernel_size=kernel, sigma=sigma
+            )
+
+        return self._signal_to_mask(signal, inpaint)
+
+    def _signal_to_mask(self, signal, inpaint):
+        """Shared last stage: average across steps, threshold, clamp coverage."""
+        decay = float(self.mask_signal_ema)
+        if decay > 0.0:
+            signal = signal / (signal.mean(dim=(1, 2, 3), keepdim=True) + 1e-12)
+            previous = self._mask_signal_state
+            if previous is not None and previous.shape == signal.shape:
+                signal = decay * previous + (1.0 - decay) * signal
+            self._mask_signal_state = signal.detach()
+
+        mask = self._threshold_mask(signal, inpaint, normalize=True)
+        return self._clamp_mask_coverage(mask, signal, inpaint)
+
+    def _pixel_signal_mask(self, signal, dilation, inpaint):
+        """Reverted mask from a pixel-resolution signal: gradient or relevance."""
+        signal = signal.abs()
+        if signal.dim() == 4 and signal.shape[1] > 1:
+            signal = signal.sum(dim=1, keepdim=True)
+
+        sigma = float(self.mask_gaussian_sigma)
+        if sigma > 0.0:
+            kernel = int(dilation) | 1
+            signal = torchvision.transforms.functional.gaussian_blur(
+                signal, kernel_size=kernel, sigma=sigma
+            )
+
+        return self._signal_to_mask(signal, inpaint)
 
     @torch.no_grad()
     def generate_mask(self, x1, x2, dilation):
@@ -3846,46 +4595,26 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
 
         return None
 
-    def ddpm_inversion(self, x_in, explainer_config, predictor, target_classes, t):
-        """Optimise the inverted start latent directly against the predictor.
-
-        ``encode_image`` yields ``x_T`` and the noise maps of ``x_in``; ``x_T`` is
-        made a parameter and updated with SGD or Adam (``explainer_config.optimizer``,
-        ``learning_rate``, ``momentum``) for ``explainer_config.gradient_steps``
-        steps on the cross-entropy of ``predictor(decode_image(z_t)) / temperature``
-        towards ``target_classes``. Gradients are sparsified with
-        ``self.grad_threshold`` and clipped to ``gradient_clipping``.
-
-        Parameters
-        ----------
-        x_in : torch.Tensor
-            Input image ``(1, 3, H, W)``.
-        explainer_config : ExplainerConfig
-            Optimiser settings as listed above.
-        predictor : nn.Module
-            Classifier; it is cast to half precision and set to eval mode.
-        target_classes : torch.Tensor
-            Target labels.
-        t : float
-            Unused.
-
-        Returns
-        -------
-        torch.Tensor
-            Final decoded image ``(1, 3, H, W)``.
-
-        Notes
-        -----
-        Writes many debug PNGs (gradients, intermediate outputs) to ``_DEBUG_DIR``.
-        """
+    def ddpm_inversion(
+        self,
+        x_in,
+        explainer_config,
+        predictor,
+        target_classes,
+        t,
+        encode_prompt=None,
+        decode_prompt=None,
+    ):
+        original_prompt = self.prompt
         input_size = self.config.data.input_size[1:]
         # Prepare timesteps.
+        if encode_prompt is not None:
+            self.prompt = encode_prompt
         with torch.no_grad():
             xts, variance_noises = self.encode_image(x_in.to(self.device))
-            # for idx, var in enumerate(variance_noises):
-            #     self.latent_decoder(var, img=True).save(
-            #         f"{_DEBUG_DIR}/variance{idx}.png"
-            #     )
+        if decode_prompt is not None:
+            self.prompt = decode_prompt
+        with torch.no_grad():
             latents = self.latent_encoder(x_in.to(self.device))
             to_pil = ToPILImage()
             vae_scale_factor = self.pipe.vae_scale_factor
@@ -3900,9 +4629,8 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
         lr = explainer_config.learning_rate
         momentum = explainer_config.momentum
         optimizer = explainer_config.optimizer
-        predictor.half()
         predictor.eval()
-        grads = self.clean_multiclass_cond_fn(
+        grads, _ = self.clean_multiclass_cond_fn(
             x_t=x_in.to(self.device).to(self.dtype).requires_grad_(True),
             resize=True,
             predictor_img_size=input_size,
@@ -3941,11 +4669,37 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             # x_original = x_original * (1 - boolmask) + boolmask * x_in
             x_out = self.decode_image(z_t.to(self.device), variance_noises)
             to_pil(x_out.squeeze(0).clamp(0, 1)).save(f"{_DEBUG_DIR}/x_out_{i}.png")
-            logits = predictor(x_out) / explainer_config.temperature
-            losses = loss(
-                logits, target_classes.to(self.device)
-            )  # + self.l1_loss * torch.norm(x_out - x_in.to(self.device), p=1)
-            losses.backward()
+            prox = self.l1_loss * torch.norm(
+                x_out - x_in.to(self.device), p=1
+            ) + self.l2_loss * torch.norm(z_t - xts.to(self.device), p=2)
+            if self.gradient_smoothing in ("vanilla", "distilled"):
+                logits = predictor(x_out) / explainer_config.temperature
+                losses = loss(logits, target_classes.to(self.device)) + prox
+                losses.backward()
+            else:
+                pixel_fn = {
+                    "smoothgrad": self.smooth_grad_captum,
+                    "smoothdiff": self.smooth_diff_grad,
+                }.get(self.gradient_smoothing)
+                if pixel_fn is None:
+                    raise ValueError(
+                        f"gradient_smoothing={self.gradient_smoothing!r} has no "
+                        "defined meaning for ddpm_inversion: its latent space is "
+                        "not the SD3 VAE latent space the manifold_* methods "
+                        "perturb. Use 'smoothgrad', 'smoothdiff', or 'vanilla'."
+                    )
+                pixel_grad, _ = pixel_fn(
+                    x_t=x_out.detach(),
+                    resize=True,
+                    y=target_classes.to(self.device),
+                    source_class=target_classes.to(self.device),
+                    classifier=predictor,
+                    threshold=self.grad_threshold,
+                    predictor_img_size=input_size,
+                    **self.smoothdiff_parameters,
+                )
+                surrogate = (x_out * pixel_grad.detach()).sum() + prox
+                surrogate.backward()
             grads = z_t.grad
             if self.grad_threshold > 0.0:
                 max_values = grads.abs().amax(dim=(2, 3), keepdim=True)
@@ -3969,11 +4723,10 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                     learning_rate=lr,
                     index=i,
                 )
-                ref = torch.zeros_like(grads[0]).to("cpu")
-                grad_img = high_contrast_heatmap(ref, -grads.to("cpu"))
-                self.latent_decoder(grad_img[0].to("cuda"), img=True).save(
-                    f"{_DEBUG_DIR}/grads_class{i}.png"
-                )
+                decoded_grad = self.latent_decoder(grads.to(self.device)).to("cpu")
+                ref = torch.zeros_like(decoded_grad[0])
+                grad_img, _, _ = high_contrast_heatmap(ref, -decoded_grad[0])
+                to_pil(grad_img).save(f"{_DEBUG_DIR}/grads_class{i}.png")
 
             optimizer.zero_grad()
 
@@ -3982,6 +4735,7 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             final_x = self.decode_image(z_t.to(self.device), variance_noises)
         to_pil(final_x.squeeze(0).clamp(0, 1)).save(f"{_DEBUG_DIR}/final_img.png")
         # x_original = self.decode_image(x_original.to(self.device), variance_noises)
+        self.prompt = original_prompt
         return final_x
 
     def edit(
@@ -4212,8 +4966,13 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             mask, dil_mask = generate_smooth_mask(
                 x_in.to("cuda"), x_counterfactuals, explainer_config.dilation
             )
-            boolmask = (dil_mask < explainer_config.inpaint).float()
-            _log.info("%s", "using fixed mask")
+            if self.exclusion_inpaint is None:
+                boolmask = self._threshold_mask(
+                    dil_mask, explainer_config.inpaint, normalize=False
+                )
+            else:
+                boolmask = (dil_mask < float(self.exclusion_inpaint)).float()
+            print("using fixed mask")
             # to_pil(boolmask.squeeze(0).clamp(0, 1)).save(
             #     f"{_DEBUG_DIR}/boolmask_{mode}.png"
             # )
@@ -4303,7 +5062,12 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
                 x_in.to("cuda"), x_counterfactuals, explainer_config.dilation
             )
 
-            boolmask = (dil_mask < explainer_config.inpaint).float()
+            if self.exclusion_inpaint is None:
+                boolmask = self._threshold_mask(
+                    dil_mask, explainer_config.inpaint, normalize=False
+                )
+            else:
+                boolmask = (dil_mask < float(self.exclusion_inpaint)).float()
             # to_pil(boolmask.squeeze(0).clamp(0, 1)).save(
             #     f"{_DEBUG_DIR}/boolmask.png"
             # )
@@ -4349,7 +5113,12 @@ class DiffusionGenerator(EditCapableGenerator):  # InvertibleGenerator
             x_in.to("cuda"), x_counterfactuals, explainer_config.dilation
         )
 
-        boolmask = (dil_mask < explainer_config.inpaint).float()
+        if self.exclusion_inpaint is None:
+            boolmask = self._threshold_mask(
+                dil_mask, explainer_config.inpaint, normalize=False
+            )
+        else:
+            boolmask = (dil_mask < float(self.exclusion_inpaint)).float()
 
         mask_path = os.path.join(base_path, "masks")
         os.makedirs(mask_path, exist_ok=True)

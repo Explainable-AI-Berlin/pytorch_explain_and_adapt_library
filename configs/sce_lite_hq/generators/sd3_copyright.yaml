@@ -1,0 +1,20 @@
+category                : generator
+generator_type          : DiffusionGenerator
+data                    : <PEAL_BASE>/configs/sce_lite_hq/data/celeba_copyrighttag_generator.yaml
+base_path               : $PEAL_RUNS/sce_lite_hq/stable_diffusion3
+seed                    : 0
+grad_threshold          : 0.0
+l1_loss                 : 0.01
+l2_loss                 : 0.01
+mask_channel_norm       : true
+mask_gaussian_sigma     : 0.0
+parameters_manifold_smoothing:
+  n_samples             : 8
+  strength              : 0.25
+  num_inference_steps   : 1
+  prompt                : null
+  guidance_scale        : null
+  exact_traj_grad       : true
+  antithetic            : true
+exclusion_inpaint       : 0.05
+mask_downsample         : nearest

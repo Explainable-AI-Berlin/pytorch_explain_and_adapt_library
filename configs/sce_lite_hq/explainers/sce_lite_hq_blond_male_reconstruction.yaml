@@ -1,0 +1,18 @@
+category                : explainer
+explainer_type          : SCE
+attempt_grouping        : factual
+num_attempts            : 2
+merge_clusters          : concatenate
+optimizer               : SGD
+num_discretization_steps: 20
+dist_l1                 : 0.0005
+tracking_level          : 4
+learning_rate           : 0.0
+inpaint                 : 0.3
+dilation                : 15
+gradient_clipping       : 99999.0
+replace_with_activation : ""
+use_clustering          : false
+visualize_gradients     : true
+allow_overlap           : true
+use_exclusion_mask      : false

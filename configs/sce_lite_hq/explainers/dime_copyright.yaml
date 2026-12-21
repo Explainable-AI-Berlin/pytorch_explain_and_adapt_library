@@ -1,0 +1,16 @@
+explainer_type: ACE
+category: explainer
+attention_resolutions: 32,16,8
+batch_size: 50
+classifier_path: models/classifier.pth
+classifier_scales: 8,10,15
+clustering_strategy: highest_activation
+data_dir: /path/to/celeba
+exp_name: expname
+gpu: '2'
+merge_clusters: best
+method: dime
+num_attempts: 2
+subtype: FastDiME
+timestep_respacing: 200
+tracking_level: 4

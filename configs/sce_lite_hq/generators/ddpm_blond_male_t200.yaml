@@ -1,0 +1,8 @@
+generator_type: DDPM
+category: generator
+base_path: $PEAL_RUNS/celeba1k/ddpm
+data: <PEAL_BASE>/configs/sce_lite_hq/data/blond_male_baselines_ddpm_generator.yaml
+batch_size: 49
+image_size: 128
+is_trained: true
+timestep_respacing: '200'

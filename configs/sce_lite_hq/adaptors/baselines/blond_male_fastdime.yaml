@@ -1,0 +1,18 @@
+# python run_cfkd.py --config "<PEAL_BASE>/configs/sce_lite_hq/adaptors/baselines/blond_male_fastdime.yaml"
+adaptor_type: CFKD
+category: adaptor
+batch_size: 4
+calculate_explainer_stats: true
+calculate_group_accuracies: true
+clustering_strategy: null
+tracking_level: 3
+generator: <PEAL_BASE>/configs/sce_lite_hq/generators/ddpm_blond_male_t200.yaml
+explainer: <PEAL_BASE>/configs/sce_lite_hq/explainers/fastdime_blond_male.yaml
+training: <PEAL_BASE>/configs/sce_lite_hq/training/blond_male_finetuning.yaml
+data: <PEAL_BASE>/configs/sce_lite_hq/data/blond_male_baselines.yaml
+test_data: <PEAL_BASE>/configs/sce_lite_hq/data/blond_male_baselines_test.yaml
+student: $PEAL_RUNS/celeba1k/Blond_Hair/resnet18_poisoned098/model.cpl
+teacher: $PEAL_RUNS/celeba/Blond_Hair/resnet18_unpoisoned/model.cpl
+base_dir: $PEAL_RUNS/sce_lite_hq/baselines/blond_male_fastdime
+task:
+  y_selection: [Blond_Hair]

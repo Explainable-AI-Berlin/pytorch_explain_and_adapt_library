@@ -1,0 +1,18 @@
+# python run_cfkd.py --config "<PEAL_BASE>/configs/sce_lite_hq/adaptors/copyright_sce_lite_hq.yaml"
+adaptor_type                : CFKD
+category                    : adaptor
+batch_size                  : 4
+tracking_level              : 4
+calculate_group_accuracies  : true
+calculate_explainer_stats   : true
+clustering_strategy         : null
+generator                   : <PEAL_BASE>/configs/sce_lite_hq/generators/sd3_copyright.yaml
+explainer                   : <PEAL_BASE>/configs/sce_lite_hq/explainers/sce_lite_hq_copyright.yaml
+training                    : <PEAL_BASE>/configs/sce_lite_hq/training/copyright_finetuning.yaml
+data                        : <PEAL_BASE>/configs/sce_lite_hq/data/celeba_copyrighttag_poisoned100.yaml
+test_data                   : <PEAL_BASE>/configs/sce_lite_hq/data/celeba_copyrighttag_test_conf050.yaml
+student                     : $PEAL_RUNS/copy_right_tags/classifier_poisoned100/model.cpl
+teacher                     : $PEAL_RUNS/copy_right_tags/classifier_unpoisoned/model.cpl
+base_dir                    : $PEAL_RUNS/sce_lite_hq/copyright
+task:
+  y_selection               : [Smiling]

@@ -72,6 +72,10 @@ class ExplainerConfig(BaseModel):
     """
     The number of counterfactuals created for the same sample.
     """
+    attempt_grouping: str = "index"
+    """
+    How the statistics group the attempts of one factual: "index" or "factual".
+    """
     seed: int = 0
     """
     The seed of all randomness to make results reproducible.
