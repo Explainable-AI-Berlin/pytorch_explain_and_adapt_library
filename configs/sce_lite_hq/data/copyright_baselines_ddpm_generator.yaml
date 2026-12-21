@@ -1,0 +1,11 @@
+confounding_factors: [Smiling, Confounder]
+dataset_class: celeba
+dataset_origin_path: $PEAL_DATA/celeba
+dataset_path: $PEAL_DATA/celeba_copyrighttag
+normalization: [0.5, 0.5]
+num_samples: 202599
+output_size: [41]
+output_type: multiclass
+seed: null
+set_negative_to_zero: false
+split: [1.0, 1.0]

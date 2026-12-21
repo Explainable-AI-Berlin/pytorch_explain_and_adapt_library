@@ -42,6 +42,7 @@ from peal.global_utils import (
     embed_numberstring,
     extract_penultima_activation,
     cprint,
+    group_indices_by_factual,
 )
 from peal.generators.interfaces import (
     InvertibleGenerator,
@@ -210,6 +211,10 @@ class SCEConfig(ExplainerConfig):
     allow_overlap: bool = False
     """
     Whether to use the diversification tool that forbids changing the same area of the input image again or not.
+    """
+    use_exclusion_mask: bool = True
+    """
+    Whether attempt n excludes the region that attempt n-1 changed (Phase II).
     """
     use_gradient_filtering: bool = True
     """
@@ -1516,7 +1521,11 @@ class CounterfactualExplainer(ExplainerInterface):
                         mode=mode,
                         predictor_datasets=self.predictor_datasources,
                         base_path=explainer_path,
-                        boolmask_in=boolmask_in,
+                        boolmask_in=(
+                            boolmask_in
+                            if self.explainer_config.use_exclusion_mask
+                            else None
+                        ),
                         attempt_number=i,
                     )
                     previous_attempts.append(previous_batch)
@@ -2206,7 +2215,8 @@ class CounterfactualExplainer(ExplainerInterface):
         explanations_dict : dict
             Flattened explanations. ``clusters<i>`` lists are derived from
             ``x_counterfactual_list`` when missing, by striding with
-            ``explainer_config.num_attempts``.
+            ``explainer_config.num_attempts`` (``attempt_grouping: index``) or
+            by grouping identical factuals (``attempt_grouping: factual``).
         explainer_stats_clusters : sequence of int, optional
             Which attempt indices to use; defaults to the first two (or one,
             if only one attempt was run).
@@ -2227,7 +2237,38 @@ class CounterfactualExplainer(ExplainerInterface):
         tracked_stats = {}
         latent_differences = None
         # TODO is this correct??
-        if not "clusters0" in explanations_dict.keys():
+        if (
+            not "clusters0" in explanations_dict.keys()
+            and getattr(self.explainer_config, "attempt_grouping", "index") == "factual"
+        ):
+            attempts = self.explainer_config.num_attempts
+            groups = [
+                group
+                for group in group_indices_by_factual(explanations_dict["x_list"])
+                if len(group) >= attempts
+            ]
+            for cluster_idx in range(attempts):
+                explanations_dict["clusters" + str(cluster_idx)] = [
+                    explanations_dict["x_counterfactual_list"][group[cluster_idx]]
+                    for group in groups
+                ]
+                for source, target in (
+                    ("y_target_end_confidence_list", "cluster_confidence"),
+                    (
+                        "y_target_end_confidence_distilled_list",
+                        "cluster_confidence_distilled",
+                    ),
+                ):
+                    if source in explanations_dict:
+                        explanations_dict[target + str(cluster_idx)] = [
+                            explanations_dict[source][group[cluster_idx]]
+                            for group in groups
+                        ]
+            explanations_dict["cluster_factuals"] = [
+                explanations_dict["x_list"][group[0]] for group in groups
+            ]
+
+        elif not "clusters0" in explanations_dict.keys():
             for cluster_idx in range(self.explainer_config.num_attempts):
                 explanations_dict["clusters" + str(cluster_idx)] = []
                 for i in range(
@@ -2253,7 +2294,9 @@ class CounterfactualExplainer(ExplainerInterface):
         if hasattr(self.val_dataset, "sample_to_2d_latent"):
             latents_original = []
             for i, e in enumerate(
-                explanations_dict["x_list"][: len(explanations_dict["clusters0"])]
+                explanations_dict.get("cluster_factuals", explanations_dict["x_list"])[
+                    : len(explanations_dict["clusters0"])
+                ]
             ):
                 hint = (
                     explanations_dict["hint_list"][i]
@@ -2293,7 +2336,9 @@ class CounterfactualExplainer(ExplainerInterface):
             for c in active_cluster_indices:
                 x_difference_list = [
                     explanations_dict["clusters" + str(c)][i]
-                    - explanations_dict["x_list"][i]
+                    - explanations_dict.get(
+                        "cluster_factuals", explanations_dict["x_list"]
+                    )[i]
                     for i in range(len(explanations_dict["clusters0"]))
                 ]
                 foreground_change = [
@@ -2508,7 +2553,9 @@ class CounterfactualExplainer(ExplainerInterface):
         for vi, (sample_idx, sparsity_score) in enumerate(
             zip(valid_sample_indices, latent_sparsities)
         ):
-            factual = explanations_dict["x_list"][sample_idx]
+            factual = explanations_dict.get(
+                "cluster_factuals", explanations_dict["x_list"]
+            )[sample_idx]
             counterfactual = explanations_dict["clusters" + str(c0)][sample_idx]
 
             # Get target end confidence (original predictor)
@@ -2629,7 +2676,9 @@ class CounterfactualExplainer(ExplainerInterface):
         for vi, (sample_idx, cos_sim) in enumerate(
             zip(valid_sample_indices, cosine_similarities)
         ):
-            factual = explanations_dict["x_list"][sample_idx]
+            factual = explanations_dict.get(
+                "cluster_factuals", explanations_dict["x_list"]
+            )[sample_idx]
             cf0 = explanations_dict["clusters" + str(c0)][sample_idx]
             cf1_sample = explanations_dict["clusters" + str(c1)][sample_idx]
 

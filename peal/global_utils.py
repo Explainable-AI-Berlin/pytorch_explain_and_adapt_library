@@ -766,6 +766,25 @@ def load_yaml_config(config_path, config_model=None, return_namespace=True):
     return config
 
 
+def group_indices_by_factual(x_list):
+    """Group entry indices by the factual they belong to."""
+    import hashlib
+
+    groups = {}
+    order = []
+    for index, sample in enumerate(x_list):
+        if isinstance(sample, torch.Tensor):
+            raw = sample.detach().cpu().numpy()
+        else:
+            raw = np.asarray(sample)
+        key = hashlib.md5(np.ascontiguousarray(raw).tobytes()).hexdigest()
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(index)
+    return [groups[key] for key in order]
+
+
 def save_yaml_config(config, config_path):
     """
     This function saves a config to a yaml file.
@@ -1273,12 +1292,13 @@ def generate_ssim_overlay(x, counterfactual, alpha_factor=1.5):
 
 
 @torch.no_grad()
-def generate_smooth_mask(x1, x2, dilation, max_avg_combination=0.5):
+def generate_smooth_mask(x1, x2, dilation, max_avg_combination=0.5, sigma=2.0):
     """Build the change mask that drives the repaint step.
 
     The raw mask is the channel-summed absolute difference of the two
     batches. The dilated mask is that mask blurred with a Gaussian kernel of
-    width ``dilation`` and sigma 2, clamped to ``[0, 1]`` and divided by the
+    width ``dilation`` and standard deviation ``sigma``, clamped to
+    ``[0, 1]`` and divided by the
     per-sample maximum of the raw mask, so that the strongest changed pixel
     reaches 1 and its neighbourhood decays smoothly. Callers threshold the
     dilated mask to decide which region stays untouched.
@@ -1293,6 +1313,10 @@ def generate_smooth_mask(x1, x2, dilation, max_avg_combination=0.5):
     max_avg_combination : float, optional
         Kept for the commented-out max/average pooling variant; it has no
         effect on the returned masks.
+    sigma : float, optional
+        Standard deviation of the Gaussian blur. Default 2.0, the value that
+        was fixed before. ``dilation`` sets only the kernel size, so past a
+        kernel of about 3 * sigma a larger ``dilation`` changes nothing.
 
     Returns
     -------
@@ -1310,7 +1334,7 @@ def generate_smooth_mask(x1, x2, dilation, max_avg_combination=0.5):
     mask = (x1 - x2).abs().sum(dim=1, keepdim=True)
     # mask = mask / mask.view(mask.size(0), -1).max(dim=1)[0].view(-1, 1, 1, 1)
     # dil_mask = mask
-    blurring = torchvision.transforms.GaussianBlur(dilation, sigma=2.0)
+    blurring = torchvision.transforms.GaussianBlur(dilation, sigma=sigma)
     dil_mask = blurring(mask)
 
     dil_mask = torch.clamp(dil_mask, 0, 1)

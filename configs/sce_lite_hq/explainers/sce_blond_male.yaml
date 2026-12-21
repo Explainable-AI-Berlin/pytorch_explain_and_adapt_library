@@ -1,0 +1,26 @@
+explainer_type: SCE
+category: explainer
+clustering_strategy: activation_clusters
+dilation: 13
+dist_l1: 0.0005
+distilled_predictor:
+  architecture: torchvision_resnet18
+  distill_from: predictor
+  task:
+    criterions: {ce: 1.0, l2: 100.0}
+    output_channels: 2
+    output_type: singleclass
+    y_selection: [prediction]
+  training: {adv_training: true, class_balanced: true, label_smoothing: 0.05, learning_rate: 0.001, max_epochs: 10,
+    mixup_alpha: 10, optimizer: adam, steps_per_epoch: 1000, test_batch_size: 32, train_batch_size: 32,
+    use_mixup: true, val_batch_size: 4}
+gradient_clipping: 1000000000000.0
+inpaint: 0.15
+learning_rate: 300.0
+merge_clusters: concatenate
+num_attempts: 2
+num_discretization_steps: 20
+optimizer: SGD
+tracking_level: 3
+use_clustering: false
+visualize_gradients: true

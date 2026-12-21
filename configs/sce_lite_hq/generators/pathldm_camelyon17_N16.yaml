@@ -1,0 +1,18 @@
+category                : generator
+generator_type          : DDPMPathLDM
+data                    : <PEAL_BASE>/configs/sce_lite_hq/data/camelyon17_1k_poisoned098_generator.yaml
+base_path               : $PEAL_RUNS/sce_lite_hq/DDPMPathLDM
+batch_size              : 4
+l1_loss                 : 0.003
+l2_loss                 : 0.003
+mask_gaussian_sigma     : 4.0
+timestep_respacing      : "57"
+vae_latent_shape        : [3, 64, 64]
+parameters_manifold_smoothing:
+  n_samples             : 16
+  strength              : 0.3
+  num_inference_steps   : 1
+  exact_traj_grad       : true
+  antithetic            : true
+  sample_chunk          : 8
+mask_downsample         : nearest

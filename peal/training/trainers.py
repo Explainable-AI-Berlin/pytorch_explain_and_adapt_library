@@ -43,6 +43,7 @@ from peal.global_utils import (
     replace_relu_with_leakyrelu,
     cprint,
     onehot,
+    set_random_seed,
 )
 from peal.training.interfaces import PredictorConfig
 from peal.training.loggers import log_images_to_writer
@@ -1410,6 +1411,8 @@ def distill_predictor(
     only_last_layer=False,
     continue_training=False,
     task_config=None,
+    seed=None,
+    deterministic=False,
 ):
     """Train a student predictor on data relabelled by ``predictor``.
 
@@ -1446,6 +1449,14 @@ def distill_predictor(
         Forwarded to :meth:`ModelTrainer.fit`.
     task_config : TaskConfig, optional
         Overrides the task config of the relabelled datasets.
+    seed : int, optional
+        Seed for every random generator, set before the student is built. Then
+        the head initialization, the batch order and the PGD noise do not
+        depend on what the run drew before. Default None keeps the old
+        behaviour.
+    deterministic : bool, optional
+        Also ask PyTorch for deterministic kernels (a warning only where none
+        exists). Default False.
 
     Returns
     -------
@@ -1457,6 +1468,10 @@ def distill_predictor(
     Exception
         When the datasource type matches no relabelling strategy.
     """
+    if seed is not None:
+        set_random_seed(seed)
+    if deterministic:
+        torch.use_deterministic_algorithms(True, warn_only=True)
     predictor_distillation = load_yaml_config(
         predictor_distillation,
         PredictorConfig,

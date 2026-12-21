@@ -1,12 +1,14 @@
 Welcome to the Pytorch Explain and Adapt Library (PEAL)!
 
-The contribution of this library is three-fold:
+The contribution of this library is four-fold:
 
 1) Official implementation of the **Smoothed Counterfactual Explorer (SCE)**.
 
 2) Official implementation of **Counterfactual Knowledge Distillation (CFKD)**.
 
 3) Official implementation of **Disentangled Diffusion Autoencoders (DiDAE)**.
+
+4) Official implementation of **SCE-LITE-HQ**.
 
 Additionally, the library includes reimplementations of other commonly used counterfactual explainers and model robustification techniques.
 
@@ -48,6 +50,19 @@ If you use DiDAE (https://arxiv.org/pdf/2601.21851) useful consider citing:
 
 You can reproduce the results from the paper with reproduction_scripts/reproduce_didae_results.sh.
 
+If you use SCE-LITE-HQ (https://arxiv.org/abs/2603.17048) useful consider citing:
+
+```
+@article{zeid2026scelitehq,
+  title={SCE-LITE-HQ: Smooth visual counterfactual explanations with generative foundation models},
+  author={Zeid, Ahmed and Bender, Sidney},
+  journal={Transactions on Machine Learning Research},
+  year={2026}
+}
+```
+
+You can reproduce the results from the paper with reproduction_scripts/reproduce_sce_lite_hq_results.sh.
+
 ## Three ways to use PEAL
 
 Every method runs from one config file, so the same experiment can be driven three ways:
@@ -56,7 +71,7 @@ Every method runs from one config file, so the same experiment can be driven thr
    `peal-train-predictor`, `peal-train-generator` and eight more, all listed in the "Commands"
    table of `docs/installation.md` (from a clone, the identically named scripts in the
    repository root, e.g. `python run_cfkd.py --config <config.yaml>`, run the same code). This is also how the papers'
-   results are reproduced: `reproduction_scripts/reproduce_{sce,cfkd,didae}_results.sh` are
+   results are reproduced: `reproduction_scripts/reproduce_{sce,cfkd,didae,sce_lite_hq}_results.sh` are
    sequences of these commands.
 2. **Python API.** `import peal` exposes the config models, the factories and the methods
    (`peal.CFKD`, `peal.DiDAE`, `peal.get_generator`, `peal.get_predictor`, ...), loaded lazily so
@@ -544,7 +559,7 @@ peal/dependencies - integration of related work that does not provide a library
 
 configs - generic config files, that can be either directly used, extended, adapted or exchanged
 
-reproduction_scripts - the shell scripts that reproduce the SCE, CFKD and DiDAE paper results, plus the multi-GPU launchers of the ImageNet / CelebA generator trainings
+reproduction_scripts - the shell scripts that reproduce the SCE, CFKD, DiDAE and SCE-LITE-HQ paper results, plus the multi-GPU launchers of the ImageNet / CelebA generator trainings
 
 tools - stand-alone helper scripts (RAEv2 install, weight export, ONNX export of a torchvision model, ImageNet pair extraction, SpRAy labelling, speed benchmark, finetuning grid search)
 
